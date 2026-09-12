@@ -201,6 +201,21 @@ def update_xhs_account(account_id: int, payload: XhsAccountUpdateIn, _: Admin, d
         account.enabled = payload.enabled
     if payload.priority is not None:
         account.priority = payload.priority
+    # CDP 端口变更：唯一性校验 + release 旧 Chrome 实例
+    if payload.cdp_port is not None and payload.cdp_port != account.cdp_port:
+        existing = db.scalar(
+            select(XhsAccount).where(
+                XhsAccount.cdp_port == payload.cdp_port,
+                XhsAccount.id != account.id,
+            )
+        )
+        if existing is not None:
+            raise HTTPException(409, f"端口 {payload.cdp_port} 已被账号「{existing.name}」占用")
+        try:
+            get_global_chrome_pool().release(account.session_name)
+        except Exception:  # noqa: BLE001 - release 失败不阻断配置变更
+            pass
+        account.cdp_port = payload.cdp_port
     db.commit()
     db.refresh(account)
     return {"code": 200, "message": "success", "data": _dump(account)}
