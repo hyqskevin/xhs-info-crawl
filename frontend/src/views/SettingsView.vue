@@ -108,7 +108,7 @@ async function load() {
 function resetForm() {
   Object.keys(form).forEach((key) => delete form[key])
   if (tab.value === 'cities') Object.assign(form, { name: '', recent_filter: '一周内', enabled: true })
-  else if (tab.value === 'xhs-accounts') Object.assign(form, { name: '', remark: '', platform_user_id: '', enabled: true, priority: 0 })
+  else if (tab.value === 'xhs-accounts') Object.assign(form, { name: '', remark: '', profile: '', platform_user_id: '', cdp_port: null, enabled: true, priority: 0 })
   else Object.assign(form, { platform_user_id: '', username: '', profile_url: '', city_codes: [], enabled: true, max_notes_per_crawl: 0 })
 }
 
@@ -199,6 +199,23 @@ async function checkLogin(row: any) {
     ElMessage.error(reason)
   } finally {
     checkingLoginId.value = null
+  }
+}
+
+async function openProfilePort(row: any) {
+  // 点击端口在前台打开该账号绑定的 Chrome profile 实例（复用 open-login 拉起链路）
+  openingLoginId.value = row.id
+  try {
+    await api.openXhsAccountLogin(row.id)
+    ElMessage.success(`已打开「${row.name}」的 Chrome（端口 ${row.cdp_port}）`)
+  } catch (error: any) {
+    const reason =
+      error.response?.data?.message ||
+      error.response?.data?.detail ||
+      '打开 profile 失败'
+    ElMessage.error(reason)
+  } finally {
+    openingLoginId.value = null
   }
 }
 
@@ -404,6 +421,18 @@ onMounted(load)
         </ElTableColumn>
         <ElTableColumn prop="remark" label="备注" min-width="120" show-overflow-tooltip />
         <ElTableColumn prop="session_name" label="Session 名" min-width="140" />
+        <ElTableColumn label="Profile" min-width="130">
+          <template #default="scope">
+            <span v-if="scope.row.profile">{{ scope.row.profile }}</span>
+            <span v-else style="color: #909399">未绑定</span>
+          </template>
+        </ElTableColumn>
+        <ElTableColumn label="Profile 端口" width="110">
+          <template #default="scope">
+            <ElButton v-if="scope.row.cdp_port" text type="primary" @click="openProfilePort(scope.row)">{{ scope.row.cdp_port }}</ElButton>
+            <span v-else style="color: #909399">—</span>
+          </template>
+        </ElTableColumn>
         <ElTableColumn label="登录状态" width="120">
           <template #default="scope">
             <ElTag :type="loginStatusOf(scope.row.login_status).type as any">{{ loginStatusOf(scope.row.login_status).label }}</ElTag>
@@ -466,6 +495,19 @@ onMounted(load)
         </div>
 
         <div class="config-group">
+          <h4 class="config-group-title">抓取并发配置</h4>
+          <ElFormItem label="OCR 并行进程数">
+            <ElInputNumber v-model="systemConfig.ocr_parallel_workers" :min="1" :max="8" :step="1" style="width: 100%" />
+          </ElFormItem>
+          <ElFormItem label="LLM 并行线程数">
+            <ElInputNumber v-model="systemConfig.llm_parallel_workers" :min="1" :max="16" :step="1" style="width: 100%" />
+          </ElFormItem>
+          <ElFormItem label="下载批大小">
+            <ElInputNumber v-model="systemConfig.download_batch_size" :min="1" :max="20" :step="1" style="width: 100%" />
+          </ElFormItem>
+        </div>
+
+        <div class="config-group">
           <h4 class="config-group-title">PaddleOCR</h4>
           <ElFormItem label="启用 OCR">
             <ElSwitch v-model="systemConfig.ocr_enabled" />
@@ -478,9 +520,6 @@ onMounted(load)
           </ElFormItem>
           <ElFormItem label="最低置信度">
             <ElInputNumber v-model="systemConfig.ocr_min_confidence" :min="0" :max="1" :step="0.1" :precision="1" style="width: 100%" />
-          </ElFormItem>
-          <ElFormItem label="并行线程数">
-            <ElInputNumber v-model="systemConfig.ocr_parallel_workers" :min="1" :max="4" :step="1" style="width: 100%" />
           </ElFormItem>
         </div>
 
@@ -610,6 +649,13 @@ onMounted(load)
           <ElInput v-model="form.platform_user_id" placeholder="可选；小红书用户 ID，留空可后续扫码时自动读取" />
         </ElFormItem>
         <ElFormItem label="备注"><ElInput v-model="form.remark" placeholder="可选；用于区分账号用途" /></ElFormItem>
+        <ElFormItem label="Profile">
+          <ElInput v-model="form.profile" placeholder="opencli profile 名（如 dapsmxcw），与账号一对一绑定；留空=用 Session 名别名" />
+        </ElFormItem>
+        <ElFormItem v-if="editingId" label="CDP 端口">
+          <ElInputNumber v-model="form.cdp_port" :min="9223" :max="9322" :step="1" style="width: 100%" placeholder="9223-9322" />
+          <div class="form-hint">修改后旧 Chrome 实例会被释放，下次「扫码登录」按新端口启动</div>
+        </ElFormItem>
         <ElFormItem label="启用"><ElSwitch v-model="form.enabled" /></ElFormItem>
         <ElFormItem label="优先级"><ElInputNumber v-model="form.priority" :min="0" :step="1" style="width: 100%" /></ElFormItem>
         <ElAlert
@@ -644,4 +690,5 @@ onMounted(load)
 .config-hint { font-size: 13px; color: #909399; font-weight: normal; margin-left: 8px; }
 .config-group { margin-bottom: 8px; }
 .config-group-title { font-size: 15px; font-weight: 600; color: #303133; margin: 0 0 12px 0; padding-bottom: 8px; border-bottom: 1px solid #ebeef5; }
+.form-hint { font-size: 12px; color: #909399; margin-top: 4px; line-height: 1.5; }
 </style>
