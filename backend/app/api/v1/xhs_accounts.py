@@ -109,6 +109,8 @@ class XhsAccountUpdateIn(BaseModel):
     profile: str | None = Field(default=None, max_length=64)
     # 高级字段：允许用户事后绑定/修改小红书用户 ID
     platform_user_id: str | None = Field(default=None, max_length=64)
+    # CDP 端口：9223-9322 范围（与 chrome_pool._CDP_PORT_START/_CDP_PORT_RANGE 同口径）
+    cdp_port: int | None = Field(default=None, ge=9223, le=9322)
     enabled: bool | None = None
     priority: int | None = None
 
