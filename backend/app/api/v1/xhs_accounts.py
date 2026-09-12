@@ -4,6 +4,7 @@
 - docs/superpowers/specs/2026-08-10-multi-xhs-account-design.md
 - docs/superpowers/specs/2026-08-12-xhs-account-registration.md
 """
+import logging
 import re
 from typing import Annotated, Any
 
@@ -20,6 +21,9 @@ from app.services.audit import record_audit
 from app.services.crawler import AuthenticationRequired, VerificationRequired
 from app.services.opencli_adapter import OpenCLIAdapter
 from app.services.chrome_pool import ChromePool, ChromeLaunchError, get_global_chrome_pool
+from app.tasks.crawl.accounts import account_profile_alias
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/xhs-accounts", tags=["xhs-accounts"])
 Admin = Annotated[dict[str, str], Depends(require_admin)]
@@ -90,6 +94,8 @@ class XhsAccountIn(BaseModel):
     remark: str = Field(default="", max_length=256)
     # 可选：不填则按 name 自动生成 xhs-<slug>（重名追加 -2/-3）
     session_name: str | None = Field(default=None, min_length=1, max_length=64)
+    # 可选：绑定的 opencli Browser Bridge profile 名（contextId，如 dapsmxcw）；账号一对一
+    profile: str | None = Field(default=None, max_length=64)
     # 小红书用户 ID；可手动填，也可由 check-login 调 whoami 自动覆盖
     platform_user_id: str | None = Field(default=None, max_length=64)
     enabled: bool = True
@@ -99,10 +105,24 @@ class XhsAccountIn(BaseModel):
 class XhsAccountUpdateIn(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=64)
     remark: str | None = Field(default=None, max_length=256)
+    # 允许事后绑定/改绑 opencli profile；空串 = 清除绑定（回退 session_name 别名）
+    profile: str | None = Field(default=None, max_length=64)
     # 高级字段：允许用户事后绑定/修改小红书用户 ID
     platform_user_id: str | None = Field(default=None, max_length=64)
     enabled: bool | None = None
     priority: int | None = None
+
+
+def _ensure_profile_free(db: Session, profile: str | None, exclude_id: int | None = None) -> None:
+    """profile 一对一绑定校验：已被其他账号绑定时 409。"""
+    if not profile:
+        return
+    query = select(XhsAccount).where(XhsAccount.profile == profile)
+    if exclude_id is not None:
+        query = query.where(XhsAccount.id != exclude_id)
+    existing = db.scalar(query)
+    if existing is not None:
+        raise HTTPException(409, f"profile '{profile}' 已绑定到账号 '{existing.name}'")
 
 
 def _dump(account: XhsAccount) -> dict[str, Any]:
@@ -111,7 +131,9 @@ def _dump(account: XhsAccount) -> dict[str, Any]:
         "name": account.name,
         "remark": account.remark,
         "session_name": account.session_name,
+        "profile": account.profile,
         "platform_user_id": account.platform_user_id,
+        "cdp_port": account.cdp_port,
         "login_status": account.login_status,
         "enabled": account.enabled,
         "priority": account.priority,
@@ -146,11 +168,13 @@ def create_xhs_account(payload: XhsAccountIn, _: Admin, db: DB) -> dict:
         name=payload.name,
         remark=payload.remark,
         session_name=session_name,
+        profile=payload.profile or None,
         platform_user_id=payload.platform_user_id,
         enabled=payload.enabled,
         priority=payload.priority,
         cdp_port=_next_available_cdp_port(db),
     )
+    _ensure_profile_free(db, account.profile)
     db.add(account)
     db.commit()
     db.refresh(account)
@@ -166,6 +190,9 @@ def update_xhs_account(account_id: int, payload: XhsAccountUpdateIn, _: Admin, d
         account.name = payload.name
     if payload.remark is not None:
         account.remark = payload.remark
+    if payload.profile is not None:
+        account.profile = payload.profile or None
+        _ensure_profile_free(db, account.profile, exclude_id=account.id)
     if payload.platform_user_id is not None:
         account.platform_user_id = payload.platform_user_id or None
     if payload.enabled is not None:
@@ -257,9 +284,9 @@ def check_login(account_id: int, _: Admin, db: DB) -> dict:
         raise HTTPException(404, "账号不存在")
     settings = get_settings()
 
-    # 2. profile_alias 通道:session_name 直接当 opencli alias 用
-    # （spec 2026-08-24 §3.1 决定 — 零 schema 改动）
-    profile_alias = account.session_name
+    # 2. profile_alias 通道:绑定 profile 优先，否则 session_name 别名
+    # （spec 2026-09-12-account-profile-binding §3）
+    profile_alias = account_profile_alias(account)
     # 向后兼容:如有 cdp_port 也仍可走 CDP 通道作为兜底（不影响主路径）
     cdp_endpoint = (
         f"http://127.0.0.1:{account.cdp_port}"
@@ -300,7 +327,6 @@ def check_login(account_id: int, _: Admin, db: DB) -> dict:
         adapter = OpenCLIAdapter(
             settings,
             session=account.session_name,
-            cdp_endpoint=cdp_endpoint,
             profile_alias=profile_alias,
         )
         raw = adapter.check_login(foreground=True, timeout=8)
@@ -357,7 +383,7 @@ def open_login(account_id: int, _: Admin, db: DB) -> dict:
             instance = chrome_pool.adopt_existing(account.session_name, account.cdp_port)
             # adopt 的实例可能不健康（所有 tab 已关 → No current window）：
             # 短超时健康检查不过 → release 后重启全新实例
-            if not wait_browser_session_ready(settings, account.session_name, timeout_s=5.0):
+            if not wait_browser_session_ready(settings, account.session_name, timeout_s=5.0, cdp_endpoint=cdp_endpoint):
                 chrome_pool.release(account.session_name)
                 instance = chrome_pool.acquire(account.session_name, preferred_port=account.cdp_port)
         else:
@@ -377,23 +403,67 @@ def open_login(account_id: int, _: Admin, db: DB) -> dict:
         cdp_endpoint = f"http://127.0.0.1:{instance.port}"
         # Chrome 新启动后 Browser Bridge 扩展连接 daemon 有几秒延迟——
         # 必须等扩展就绪再 open，否则命令落在 about:blank（2026-09-03 现场根因）
-        if not wait_browser_session_ready(settings, account.session_name, timeout_s=15.0):
-            raise HTTPException(503, "浏览器扩展尚未连接，请稍后重试（Chrome 刚启动需要几秒完成扩展连接）")
+        # 门闩（2026-09-12）：用 --profile 探测直到不再报 not connected，
+        # 未连接超时 → 503 绝不发 open（封死静默回退默认 profile 路径）
+        profile_alias = account_profile_alias(account)
+        if not wait_browser_session_ready(
+            settings, account.session_name, timeout_s=15.0, cdp_endpoint=cdp_endpoint, profile_alias=profile_alias
+        ):
+            raise HTTPException(503, "浏览器扩展尚未连接 daemon，请稍后重试（Chrome 刚启动需要几秒完成扩展连接）")
     # 打开小红书登录页（在 Chrome 实例中打开，foreground=True 拉前台）
+    # 路由（2026-09-12）：优先 CDP 直连（绕开 opencli daemon 静默回退默认 profile 的 bug），
+    # CDP 失败时 fallback 到 opencli --profile 通道（门闩已确保扩展连接）
     try:
-        adapter = OpenCLIAdapter(
-            settings,
-            session=account.session_name,
-            cdp_endpoint=cdp_endpoint,
-            profile_alias=account.session_name,
+        import json
+        import urllib.request
+        import websockets.sync.client as ws_client
+        # 1. 找已有的小红书 tab；没有则创建新 tab
+        with urllib.request.urlopen(f"http://127.0.0.1:{account.cdp_port}/json/list", timeout=5) as resp:
+            tabs = json.loads(resp.read().decode())
+        target = next((t for t in tabs if t.get("type") == "page" and "xiaohongshu" in t.get("url", "")), None)
+        if target is None:
+            # 创建新 tab（/json/new 只创建不导航，需 websocket 发 Page.navigate）
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{account.cdp_port}/json/new", timeout=5
+            ) as resp:
+                target = json.loads(resp.read().decode())
+            # 导航到登录页
+            with ws_client.connect(target["webSocketDebuggerUrl"], timeout=5) as ws:
+                ws.send(json.dumps({
+                    "id": 1, "method": "Page.navigate",
+                    "params": {"url": settings.xhs_login_url}
+                }))
+                ws.recv()
+        # 2. 激活 tab（拉前台）
+        urllib.request.urlopen(
+            f"http://127.0.0.1:{account.cdp_port}/json/activate/{target['id']}", timeout=5
         )
-        ok = adapter.run(["browser", account.session_name, "open", settings.xhs_login_url, "--window", "foreground"])
-        if not ok:
-            raise HTTPException(503, "opencli 打开登录页失败")
-    except HTTPException:
-        raise
+    except Exception as cdp_exc:
+        # CDP 直连失败 → fallback 到 opencli --profile 通道（门闩已确保扩展连接）
+        logger.warning("CDP 直连打开登录页失败，fallback 到 opencli：%s", cdp_exc)
+        try:
+            adapter = OpenCLIAdapter(
+                settings,
+                session=account.session_name,
+                profile_alias=account_profile_alias(account),
+            )
+            ok = adapter.run(["browser", account.session_name, "open", settings.xhs_login_url, "--window", "foreground"])
+            if not ok:
+                raise HTTPException(503, "opencli 打开登录页失败")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(503, f"打开登录页失败：{exc}") from exc
+    # 自动建档（2026-09-12）：池实例扩展首次连上 daemon 时，把未命名 contextId
+    # rename 成账号别名并回填 profile；失败仅日志不阻断
+    try:
+        from app.services.profile_binding import ensure_profile_binding
+        bound_ctx = ensure_profile_binding(settings, account)
+        if bound_ctx and not account.profile:
+            account.profile = bound_ctx
+            db.commit()
     except Exception as exc:
-        raise HTTPException(503, f"打开登录页失败：{exc}") from exc
+        logger.warning("profile 自动建档失败（不影响登录页打开）：%s", exc)
     return {"code": 200, "message": "success", "data": {"url": settings.xhs_login_url, "session": account.session_name}}
 
 
@@ -463,8 +533,7 @@ def logout_account(account_id: int, _: Admin, db: DB) -> dict:
     adapter = OpenCLIAdapter(
         settings,
         session=account.session_name,
-        cdp_endpoint=cdp_endpoint,
-        profile_alias=account.session_name,
+        profile_alias=account_profile_alias(account),
     )
     adapter.logout()
     try:
