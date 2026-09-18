@@ -230,6 +230,9 @@ def _collect_crawl_results(
                         blogger_id_to_cities.get(blogger.id, [])
                     )
                     results.append((city.code, tagged))
+                # 断点续跑检查点：每博主完成即记录（spec: 2026-09-12-crawl-resume-checkpoint §3.3）
+                _checkpoint_search_progress(db, task, results,
+                    blogger_entry={"blogger_id": blogger.id, "username": username, "status": "completed", "notes_found": len(items)})
     else:
         for city_code in requested_cities:
             quota_exceeded = False
@@ -242,7 +245,33 @@ def _collect_crawl_results(
                     tagged = dict(item)
                     tagged["_matched_keywords"] = [keyword]
                     results.append((city_code, tagged))
+                _checkpoint_search_progress(db, task, results,
+                    keyword_entry={"keyword": keyword, "city_code": city_code, "status": "completed"})
                 assert_execution_active(db, task.id, run_token)
             if quota_exceeded:
                 break
+    # 搜索全部完成：序列化 results，restart 时跳过搜索阶段
+    _checkpoint_search_progress(db, task, results,
+        search_completed=True, current_phase="download")
     return results, discovery_failures
+
+
+def _checkpoint_search_progress(db, task: CrawlTask, results: list, **patch) -> None:
+    """更新 task.resume_state 搜索检查点。JSON 列原地修改不被追踪，整体重赋值。"""
+    state = dict(task.resume_state) if isinstance(task.resume_state, dict) else {
+        "version": 1,
+        "search_completed": False,
+        "bloggers": [],
+        "keywords": [],
+    }
+    for key in ("bloggers", "keywords"):
+        state[key] = list(state.get(key) or [])
+    if "blogger_entry" in patch:
+        state["bloggers"].append(patch.pop("blogger_entry"))
+    if "keyword_entry" in patch:
+        state["keywords"].append(patch.pop("keyword_entry"))
+    state.update(patch)
+    if "search_results" in patch or patch.get("search_completed"):
+        state["search_results"] = [[city_code, dict(item)] for city_code, item in results]
+    task.resume_state = state
+    db.commit()
