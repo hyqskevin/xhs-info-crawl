@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Connection, Link, RefreshRight, TrendCharts, VideoPlay } from '@element-plus/icons-vue'
+import { Connection, RefreshRight, TrendCharts, VideoPlay } from '@element-plus/icons-vue'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
@@ -19,7 +19,6 @@ const router = useRouter()
 const submitting = ref(false)
 const restarting = ref(false)
 const restartingScheduleId = ref<number | null>(null)
-const openingLogin = ref(false)
 const openingLoginId = ref<number | null>(null)
 const stopping = ref(false)
 const lastTask = ref<any>(null)
@@ -445,6 +444,25 @@ async function start() {
   }
 }
 
+/** PAUSED 未登录时后端已打开该账号 explore 页（409 + data.opened_login_page）。
+ *  轮询该账号登录状态，登录后自动重发 restart 完成「并继续」（画布块5.2）。 */
+async function pollThenRestart(accountId: number, target: any) {
+  for (let i = 0; i < 36; i++) {
+    try {
+      const res = await api.checkXhsAccountLogin(accountId)
+      if (res.data.data?.logged_in) {
+        ElMessage.success(`「${res.data.data.name || '账号'}」登录成功，正在继续抓取`)
+        await restart(target)
+        return
+      }
+    } catch {
+      // 单次探测失败继续轮询
+    }
+    await new Promise((r) => setTimeout(r, 5000))
+  }
+  ElMessage.error('等待扫码超时（3 分钟），请完成扫码后再点「检测登录并继续」')
+}
+
 async function restart(taskOverride?: any) {
   const target = taskOverride || lastTask.value
   if (!target) return
@@ -454,7 +472,13 @@ async function restart(taskOverride?: any) {
     ElMessage.success(target.status === 'PAUSED' ? '登录状态正常，任务已继续抓取' : '任务已继续抓取')
     await loadLatestTask()
   } catch (error:any) {
-    ElMessage.error(error.response?.data?.message === 'AUTH_REQUIRED' ? '尚未检测到小红书登录状态，请登录后重试' : error.response?.data?.message || error.response?.data?.detail || '任务续跑失败')
+    const data = error.response?.data?.data
+    if (error.response?.data?.message === 'AUTH_REQUIRED' && data?.opened_login_page) {
+      ElMessage.warning(`已打开「${data.account_name}」的小红书页面，扫码后自动继续抓取`)
+      await pollThenRestart(data.account_id, target)
+    } else {
+      ElMessage.error(error.response?.data?.message === 'AUTH_REQUIRED' ? '尚未检测到小红书登录状态，请登录后重试' : error.response?.data?.message || error.response?.data?.detail || '任务续跑失败')
+    }
   } finally { restarting.value = false }
 }
 
@@ -468,18 +492,14 @@ async function restartScheduleTask(schedule: any, task: any) {
     ElMessage.success(task.status === 'PAUSED' ? '登录状态正常，任务已继续抓取' : '任务已继续抓取')
     await pollAnalytics()
   } catch (error:any) {
-    ElMessage.error(error.response?.data?.message === 'AUTH_REQUIRED' ? '尚未检测到小红书登录状态，请登录后重试' : error.response?.data?.message || error.response?.data?.detail || '任务续跑失败')
+    const data = error.response?.data?.data
+    if (error.response?.data?.message === 'AUTH_REQUIRED' && data?.opened_login_page) {
+      ElMessage.warning(`已打开「${data.account_name}」的小红书页面，扫码后自动继续抓取`)
+      await pollThenRestart(data.account_id, task)
+    } else {
+      ElMessage.error(error.response?.data?.message === 'AUTH_REQUIRED' ? '尚未检测到小红书登录状态，请登录后重试' : error.response?.data?.message || error.response?.data?.detail || '任务续跑失败')
+    }
   } finally { restartingScheduleId.value = null }
-}
-
-async function openLogin() {
-  openingLogin.value = true
-  try {
-    await api.openXhsLogin()
-    ElMessage.success('已打开 Chrome 小红书登录页')
-  } catch (error:any) {
-    ElMessage.error(error.response?.data?.message || '无法打开 Chrome 小红书登录页')
-  } finally { openingLogin.value = false }
 }
 
 function goAccountConfig() {
@@ -535,6 +555,24 @@ async function finish(taskOverride?: any) {
   } catch (error:any) {
     ElMessage.error(error.response?.data?.detail || '结束抓取失败')
   } finally { stopping.value = false }
+}
+
+const ocrNowLoading = ref(false)
+async function ocrNow() {
+  if (!lastTask.value) return
+  ocrNowLoading.value = true
+  try {
+    const resp = await api.ocrNow(lastTask.value.id)
+    const count = resp.data?.ocr_count ?? 0
+    if (count === 0) {
+      ElMessage.info('暂无已下载笔记')
+    } else {
+      ElMessage.success(`已触发 ${count} 篇笔记的 OCR`)
+    }
+    await loadLatestTask()
+  } catch (error:any) {
+    ElMessage.error(error.response?.data?.detail || '立即 OCR 失败')
+  } finally { ocrNowLoading.value = false }
 }
 
 onMounted(initialize)
@@ -728,7 +766,12 @@ onUnmounted(() => {
         {{ lastTask.status === 'STOP_REQUESTED' ? '正在停止…' : lastTask.status === 'PAUSED' ? '检测登录并继续' : '继续抓取' }}
       </ElButton>
       <ElButton v-if="['FAILED','PAUSED'].includes(lastTask.status)" type="danger" :loading="stopping" @click="finish()">结束抓取</ElButton>
-      <ElButton v-if="lastTask.status === 'PAUSED'" :icon="Link" :loading="openingLogin" @click="openLogin">打开小红书登录</ElButton>
+      <ElButton
+        v-if="lastTask.status === 'RUNNING' && lastTask.downloaded_notes > lastTask.ocr_notes"
+        type="primary"
+        :loading="ocrNowLoading"
+        @click="ocrNow"
+      >立即 OCR</ElButton>
       <ElButton v-if="['PENDING','RUNNING','STOP_REQUESTED'].includes(lastTask.status)" type="danger" :loading="stopping || lastTask.status === 'STOP_REQUESTED'" :disabled="lastTask.status === 'STOP_REQUESTED'" @click="stop">停止抓取</ElButton>
     </ElCard>
 
@@ -761,7 +804,6 @@ onUnmounted(() => {
         {{ resumableTask.status === 'STOP_REQUESTED' ? '正在停止…' : resumableTask.status === 'PAUSED' ? '检测登录并继续' : '继续抓取' }}
       </ElButton>
       <ElButton v-if="['FAILED','PAUSED'].includes(resumableTask.status)" type="danger" :loading="stopping" @click="finish(resumableTask)">结束抓取</ElButton>
-      <ElButton v-if="resumableTask.status === 'PAUSED'" :icon="Link" :loading="openingLogin" @click="openLogin">打开小红书登录</ElButton>
     </ElCard>
 
     <ElCard shadow="never" class="schedule-status-card">
