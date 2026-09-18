@@ -75,3 +75,6 @@ frontend/tmp/
 scripts/_screenshot_server.py
 scripts/_shot_cdp.mjs
 scripts/_shot_smoke.mjs
+
+# IDE 状态目录
+.qoder/
