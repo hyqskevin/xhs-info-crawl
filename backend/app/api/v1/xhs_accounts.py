@@ -174,7 +174,8 @@ def create_xhs_account(payload: XhsAccountIn, _: Admin, db: DB) -> dict:
         platform_user_id=payload.platform_user_id,
         enabled=payload.enabled,
         priority=payload.priority,
-        cdp_port=_next_available_cdp_port(db),
+        # 仅启用账号分配端口（画布块1.9）：停用账号不占端口池，启用时再分配
+        cdp_port=_next_available_cdp_port(db) if payload.enabled else None,
     )
     _ensure_profile_free(db, account.profile)
     db.add(account)
@@ -197,12 +198,24 @@ def update_xhs_account(account_id: int, payload: XhsAccountUpdateIn, _: Admin, d
         _ensure_profile_free(db, account.profile, exclude_id=account.id)
     if payload.platform_user_id is not None:
         account.platform_user_id = payload.platform_user_id or None
-    if payload.enabled is not None:
+    if payload.enabled is not None and payload.enabled != account.enabled:
         account.enabled = payload.enabled
+        if payload.enabled:
+            # 启用：补分配端口（画布块1.9）
+            account.cdp_port = _next_available_cdp_port(db)
+        else:
+            # 停用：释放 Chrome 实例 + 归还端口（release 失败不阻断，同端口变更语义）
+            try:
+                get_global_chrome_pool().release(account.session_name)
+            except Exception:  # noqa: BLE001
+                pass
+            account.cdp_port = None
     if payload.priority is not None:
         account.priority = payload.priority
-    # CDP 端口变更：唯一性校验 + release 旧 Chrome 实例
+    # CDP 端口变更：唯一性校验 + release 旧 Chrome 实例（仅启用账号可改，画布块1.9）
     if payload.cdp_port is not None and payload.cdp_port != account.cdp_port:
+        if not account.enabled:
+            raise HTTPException(409, "账号已停用，启用后才能修改端口")
         existing = db.scalar(
             select(XhsAccount).where(
                 XhsAccount.cdp_port == payload.cdp_port,
@@ -299,6 +312,8 @@ def check_login(account_id: int, _: Admin, db: DB) -> dict:
     account = db.get(XhsAccount, account_id)
     if account is None:
         raise HTTPException(404, "账号不存在")
+    if not account.enabled:
+        raise HTTPException(409, "账号已停用，请先启用账号（启用时自动分配端口）")
     settings = get_settings()
 
     # 2. profile_alias 通道:绑定 profile 优先，否则 session_name 别名
@@ -375,76 +390,86 @@ def check_login(account_id: int, _: Admin, db: DB) -> dict:
         raise HTTPException(503, f"登录检查失败：{exc}") from exc
 
 
-@router.post("/{account_id}/open-login")
-def open_login(account_id: int, _: Admin, db: DB) -> dict:
-    """打开小红书登录页（让用户扫码登录该账号）。
+def open_account_login_page(settings, db: Session, account: XhsAccount) -> dict[str, Any]:
+    """打开账号绑定的 Chrome 实例并前台导航到 explore 页。
 
-    强制路由到该账号的独立 Chrome 实例（ChromePool）——保证扫码后 cookie
-    写入该账号对应的 user-data-dir，下次抓取自动使用。
+    供 open-login 端点与 tasks.restart PAUSED 分支复用（画布块5.1）：
+    adopt/acquire → 扩展就绪门闩 → CDP 直连导航 → opencli fallback → 自动建档。
+    返回 {"url", "session", "port"}；Chrome 启动失败/扩展未连接抛 HTTPException。
     """
-    account = db.get(XhsAccount, account_id)
-    if account is None:
-        raise HTTPException(404, "账号不存在")
-    settings = get_settings()
+    from app.services.opencli_extension import cdp_version_ok, wait_browser_session_ready
+
     cdp_endpoint = (
         f"http://127.0.0.1:{account.cdp_port}"
         if account.cdp_port is not None
         else None
     )
-    if account.cdp_port is not None:
-        from app.services.opencli_extension import cdp_version_ok, wait_browser_session_ready
+    chrome_pool = get_global_chrome_pool()
+    if account.cdp_port is not None and cdp_version_ok(account.cdp_port):
         # DB 记录端口上有活 Chrome（后端重启后 pool 内存态丢失的常见场景）→ adopt 复用，
         # 避免 acquire 重分配端口与 DB cdp_port 错位（UNIQUE 冲突 500）
-        if cdp_version_ok(account.cdp_port):
-            chrome_pool = get_global_chrome_pool()
-            instance = chrome_pool.adopt_existing(account.session_name, account.cdp_port)
-            # adopt 的实例可能不健康（所有 tab 已关 → No current window）：
-            # 短超时健康检查不过 → release 后重启全新实例
-            if not wait_browser_session_ready(settings, account.session_name, timeout_s=5.0, cdp_endpoint=cdp_endpoint):
-                chrome_pool.release(account.session_name)
-                instance = chrome_pool.acquire(account.session_name, preferred_port=account.cdp_port)
-        else:
-            try:
-                chrome_pool = get_global_chrome_pool()
-                # preferred_port = 账号自己的 DB 端口：空闲时优先复用，
-                # 写回 DB 不会撞其他账号的 cdp_port UNIQUE 约束
-                instance = chrome_pool.acquire(account.session_name, preferred_port=account.cdp_port)
-            except ChromeLaunchError as exc:
-                raise HTTPException(503, f"Chrome 实例启动失败：{exc}") from exc
-        # 同步端口回 DB
-        if instance.port != account.cdp_port:
-            account.cdp_port = instance.port
-            db.commit()
-        # pool 实际分配端口可能与 DB 记录不同（跨进程端口冲突后重分配）——
-        # 端点必须在 acquire 之后按实例动态端口解析，用旧端口会打开错误的 Chrome 实例
-        cdp_endpoint = f"http://127.0.0.1:{instance.port}"
-        # Chrome 新启动后 Browser Bridge 扩展连接 daemon 有几秒延迟——
-        # 必须等扩展就绪再 open，否则命令落在 about:blank（2026-09-03 现场根因）
-        # 门闩（2026-09-12）：用 --profile 探测直到不再报 not connected，
-        # 未连接超时 → 503 绝不发 open（封死静默回退默认 profile 路径）
-        profile_alias = account_profile_alias(account)
-        if not wait_browser_session_ready(
-            settings, account.session_name, timeout_s=15.0, cdp_endpoint=cdp_endpoint, profile_alias=profile_alias
-        ):
-            raise HTTPException(503, "浏览器扩展尚未连接 daemon，请稍后重试（Chrome 刚启动需要几秒完成扩展连接）")
-    # 打开小红书登录页（在 Chrome 实例中打开，foreground=True 拉前台）
-    # 路由（2026-09-12）：优先 CDP 直连（绕开 opencli daemon 静默回退默认 profile 的 bug），
-    # CDP 失败时 fallback 到 opencli --profile 通道（门闩已确保扩展连接）
+        instance = chrome_pool.adopt_existing(account.session_name, account.cdp_port)
+        # adopt 的实例可能不健康（所有 tab 已关 → No current window）：
+        # 短超时健康检查不过 → release 后重启全新实例
+        if not wait_browser_session_ready(settings, account.session_name, timeout_s=5.0, cdp_endpoint=cdp_endpoint):
+            chrome_pool.release(account.session_name)
+            instance = chrome_pool.acquire(account.session_name, preferred_port=account.cdp_port)
+    else:
+        try:
+            # preferred_port = 账号自己的 DB 端口：空闲时优先复用，
+            # 写回 DB 不会撞其他账号的 cdp_port UNIQUE 约束；None（未分配）由 pool 挑选
+            instance = chrome_pool.acquire(account.session_name, preferred_port=account.cdp_port)
+        except ChromeLaunchError as exc:
+            raise HTTPException(503, f"Chrome 实例启动失败：{exc}") from exc
+    # 同步端口回 DB（覆盖启用后首次打开、cdp_port=None 的场景）
+    if instance.port != account.cdp_port:
+        account.cdp_port = instance.port
+        db.commit()
+    # pool 实际分配端口可能与 DB 记录不同（跨进程端口冲突后重分配）——
+    # 必须在 acquire 之后按实例动态端口解析，用旧端口会打开错误的 Chrome 实例
+    cdp_endpoint = f"http://127.0.0.1:{instance.port}"
+    # Chrome 新启动后 Browser Bridge 扩展连接 daemon 有几秒延迟——
+    # 必须等扩展就绪再 open，否则命令落在 about:blank（2026-09-03 现场根因）
+    # 门闩（2026-09-12）：用 --profile 探测直到不再报 not connected，
+    # 未连接超时 → 503 绝不发 open（封死静默回退默认 profile 路径）
+    profile_alias = account_profile_alias(account)
+    if not wait_browser_session_ready(
+        settings, account.session_name, timeout_s=15.0, cdp_endpoint=cdp_endpoint, profile_alias=profile_alias
+    ):
+        raise HTTPException(503, "浏览器扩展尚未连接 daemon，请稍后重试（Chrome 刚启动需要几秒完成扩展连接）")
+    # 打开小红书登录页（在 Chrome 实例中打开，前台）
+    # 路由（2026-09-12 收紧）：只走 CDP 直连。账号实例的 CDP 端口是确定性路由，
+    # 不再 fallback 到 opencli open——daemon 未连该账号 profile 时 opencli 会
+    # 静默回退默认 profile（用户实测每次都开进默认 Chrome 的根因）。
+    # CDP 失败 = 实例异常，直接 503 让用户重试，绝不静默换道。
     try:
         import json
         import urllib.request
         import websockets.sync.client as ws_client
-        # 1. 找已有的小红书 tab；没有则创建新 tab
+        # 1. 找已有的小红书 tab 直接激活；没有则复用 blank 启动页导航（画布：
+        # 只打开一个 explore 页——新实例启动自带 about:blank，复用它而非新建 tab，
+        # 避免"一堆 blank + explore"堆积）
         with urllib.request.urlopen(f"http://127.0.0.1:{account.cdp_port}/json/list", timeout=5) as resp:
             tabs = json.loads(resp.read().decode())
-        target = next((t for t in tabs if t.get("type") == "page" and "xiaohongshu" in t.get("url", "")), None)
+        pages = [t for t in tabs if t.get("type") == "page"]
+        target = next((t for t in pages if "xiaohongshu" in t.get("url", "")), None)
         if target is None:
-            # 创建新 tab（/json/new 只创建不导航，需 websocket 发 Page.navigate）
-            with urllib.request.urlopen(
-                f"http://127.0.0.1:{account.cdp_port}/json/new", timeout=5
-            ) as resp:
+            # 优先复用空白启动页（about:blank / 新标签页），都没有才新建 tab
+            target = next(
+                (t for t in pages if t.get("url", "").startswith(("about:blank", "chrome://newtab"))),
+                None,
+            )
+        if target is None:
+            # 创建新 tab（/json/new 只创建不导航，需 websocket 发 Page.navigate）。
+            # Chrome 111+ 对 /json/new 强制 PUT，GET 一律 405 —— 必须用 Request(method="PUT")，
+            # 传字符串 URL 默认 GET，CDP 直连永远失败跌进 opencli fallback（2026-09-12 现场根因）
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{account.cdp_port}/json/new", method="PUT"
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
                 target = json.loads(resp.read().decode())
-            # 导航到登录页
+        # 导航到登录页（复用的 blank 页或新建 tab 都需要 navigate；已是 xiaohongshu 的 tab 跳过）
+        if "xiaohongshu" not in target.get("url", ""):
             with ws_client.connect(target["webSocketDebuggerUrl"], timeout=5) as ws:
                 ws.send(json.dumps({
                     "id": 1, "method": "Page.navigate",
@@ -456,21 +481,11 @@ def open_login(account_id: int, _: Admin, db: DB) -> dict:
             f"http://127.0.0.1:{account.cdp_port}/json/activate/{target['id']}", timeout=5
         )
     except Exception as cdp_exc:
-        # CDP 直连失败 → fallback 到 opencli --profile 通道（门闩已确保扩展连接）
-        logger.warning("CDP 直连打开登录页失败，fallback 到 opencli：%s", cdp_exc)
-        try:
-            adapter = OpenCLIAdapter(
-                settings,
-                session=account.session_name,
-                profile_alias=account_profile_alias(account),
-            )
-            ok = adapter.run(["browser", account.session_name, "open", settings.xhs_login_url, "--window", "foreground"])
-            if not ok:
-                raise HTTPException(503, "opencli 打开登录页失败")
-        except HTTPException:
-            raise
-        except Exception as exc:
-            raise HTTPException(503, f"打开登录页失败：{exc}") from exc
+        logger.warning("CDP 直连打开登录页失败（账号 %s，端口 %s）：%s", account.session_name, account.cdp_port, cdp_exc)
+        raise HTTPException(
+            503,
+            f"CDP 直连打开登录页失败：{cdp_exc}。不再回退 opencli（会静默开到默认 profile），请重试或点「检测环境」排查",
+        ) from cdp_exc
     # 自动建档（2026-09-12）：池实例扩展首次连上 daemon 时，把未命名 contextId
     # rename 成账号别名并回填 profile；失败仅日志不阻断
     try:
@@ -481,7 +496,23 @@ def open_login(account_id: int, _: Admin, db: DB) -> dict:
             db.commit()
     except Exception as exc:
         logger.warning("profile 自动建档失败（不影响登录页打开）：%s", exc)
-    return {"code": 200, "message": "success", "data": {"url": settings.xhs_login_url, "session": account.session_name}}
+    return {"url": settings.xhs_login_url, "session": account.session_name, "port": instance.port}
+
+
+@router.post("/{account_id}/open-login")
+def open_login(account_id: int, _: Admin, db: DB) -> dict:
+    """打开小红书登录页（让用户扫码登录该账号）。
+
+    强制路由到该账号的独立 Chrome 实例（ChromePool）——保证扫码后 cookie
+    写入该账号对应的 user-data-dir，下次抓取自动使用。
+    """
+    account = db.get(XhsAccount, account_id)
+    if account is None:
+        raise HTTPException(404, "账号不存在")
+    if not account.enabled:
+        raise HTTPException(409, "账号已停用，请先启用账号（启用时自动分配端口）")
+    data = open_account_login_page(get_settings(), db, account)
+    return {"code": 200, "message": "success", "data": data}
 
 
 @router.get("/{account_id}/extension-status")
@@ -519,14 +550,47 @@ def extension_status(account_id: int, _: Admin, db: DB) -> dict:
     else:
         extension_installed = False
 
+    # opencli 插件连接检测 + 自动建档（画布块3.2/3.3）：
+    # profile_alias = 显式绑定优先，回退 session_name；Chrome 未运行时 context
+    # 不可能 connected，跳过探测。未绑定 profile 时顺带 ensure_profile_binding
+    # （rename + 回填 DB，与 open-login 尾部一致）；失败仅日志不阻断。
+    profile_alias = account_profile_alias(account)
+    profile_connected = False
+    if chrome_running:
+        from app.services import profile_binding
+        try:
+            if not account.profile:
+                # 只探一次不轮询（discover_timeout_s=0）：检测环境是同步端点，
+                # 等待扩展首次连接是 open-login 的职责
+                bound_ctx = profile_binding.ensure_profile_binding(
+                    get_settings(), account, discover_timeout_s=0
+                )
+                if bound_ctx:
+                    account.profile = bound_ctx
+                    db.commit()
+                    profile_alias = account_profile_alias(account)
+            profiles = profile_binding.parse_profile_list(
+                profile_binding.list_opencli_profiles(get_settings())
+            )
+            profile_connected = any(
+                p.context_id == profile_alias or p.alias == profile_alias
+                for p in profiles
+                if p.connected
+            )
+        except Exception as exc:  # noqa: BLE001 - 探测失败不抬高端点错误
+            logger.warning("opencli 插件连接检测失败（%s）：%s", profile_alias, exc)
+
     return {
         "code": 200,
         "message": "success",
         "data": {
             "chrome_running": chrome_running,
             "extension_installed": extension_installed,
+            "profile_alias": profile_alias,
+            "profile_connected": profile_connected,
             "cdp_port": account.cdp_port,
             "session_name": account.session_name,
+            **_dump(account),
         },
     }
 

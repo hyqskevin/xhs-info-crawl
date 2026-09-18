@@ -283,6 +283,27 @@ class Settings(BaseSettings):
         for attr, default_path in defaults.items():
             if getattr(self, attr) is None:
                 setattr(self, attr, default_path)
+
+        # 路径锚定治理（2026-09-12）：所有路径字段统一归一化为绝对路径（锚定项目根），
+        # 与进程 CWD 无关——消费方即使忘调 resolve_project_path 也不会解析到
+        # CWD 相对位置（曾因此把 Chrome user-data-dir 落到 backend/data/ 空目录）
+        for attr in (
+            "data_dir_setting",
+            "image_dir_setting",
+            "export_dir_setting",
+            "archive_dir_setting",
+            "celery_folder_setting",
+            "tmp_dir_setting",
+            "paddle_pdx_cache_home",
+            "huggingface_cache_home",
+            "task_registry_path",
+            "chrome_user_data_dir",
+            "opencli_extension_path",
+            "frontend_dist_path",
+        ):
+            val = getattr(self, attr)
+            if val is not None and not Path(val).is_absolute():
+                setattr(self, attr, self.project_root / val)
         return self
 
     def resolve_project_path(self, path: Path) -> Path:

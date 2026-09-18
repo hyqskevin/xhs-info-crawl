@@ -32,6 +32,9 @@ class XhsAccount(Base):
     # ChromePool 为该账号分配的 CDP 端口；crawler 据此构造 OPENCLI_CDP_ENDPOINT 路由到对应 Chrome 实例
     # None 表示回退到默认 Chrome Browser Bridge（向后兼容）
     cdp_port: Mapped[int | None] = mapped_column(Integer, default=None, unique=True, index=True)
+    # opencli Browser Bridge profile 绑定（一对一，contextId 格式如 dapsmxcw）。
+    # 非空 = 显式绑定；空 = 运行时回退 session_name 别名。spec 2026-09-12-account-profile-binding §1
+    profile: Mapped[str | None] = mapped_column(String(64), default=None, unique=True, index=True)
     login_status: Mapped[str] = mapped_column(String(16), default="unknown")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     priority: Mapped[int] = mapped_column(Integer, default=0)

@@ -823,6 +823,82 @@
 
 ## 已完成
 
+- [x] 2026-09-14 修复重复打开 tab（canvas《抓取任务》"打开 profile 后会打开两次 tab"）
+  - 现象：抓取每篇笔记时 Chrome 显示两个 tab 加载相同页面
+  - 根因：`note()` 显式调 `browser open + wait + scroll` → xiaohongshu note 命令（Browser:yes）内部又开 tab 加载同一 URL；同一时窗两 tab 并存
+  - 实现：① note() 删掉显式 `browser open / wait / scroll` 块，让 xiaohongshu note 自己管理 tab；② 懒加载兜底交给 download() 阶段（download 也是 Browser:yes，自带开 tab）
+  - 边界：blogger_notes() 保留 `browser open <profile_url>`（about:blank 状态下 xiaohongshu user 被风控拒绝），删除会导致 blogger 发现阶段无法工作
+  - TDD：test_opencli_adapter_note_url_conversion.py 新增 TestNoteDoesNotDuplicateTab（断言 note() 不调 browser open）；老 2 个 TestNoteCallsConvert 改为断言 xiaohongshu note 收到的 URL（指向新命令而非 browser open）
+  - 回归：123 passed（adapter / crawl / ocr / account / resume 全相关面）
+  - **worker 待任务 47 跑完后重启**（opencli_adapter.py 改动）
+
+- [x] 2026-09-14 登录态 token 过期校验（canvas《抓取任务》"账号失效但未触发检测"）
+  - 现象：check_login 只看 localStorage 有 RWP_LOGIN_TOKEN 就返 logged_in=true，不读 expiredAt，过期 token 仍被判"登录正常" → 抓取直撞 SECURITY_BLOCK / Navigation rejected → 用户迷惑"账号登录都正常"
+  - 实现：① 新增模块顶层 `_is_token_expired(expired_at)`（支持 ms 时间戳 / ISO 字符串 / 缺失字段）；② check_login 在 logged_in=true 后调它，过期/缺失都改返 logged_in=false + reason=token_expired/token_expired_unknown；③ 提前 24h 判过期（小红书 token 实际有效期短于脚本申报值）
+  - TDD：test_check_login_token_expiry.py 4 用例（过期 / 有效 / 缺失 / ISO 字符串）先红后绿
+  - 回归：70 passed（test_xhs_accounts / profile_routing / account_* 等登录/账号相关面）
+  - 影响：check-login API 端点返 token_expired 时前端会自动开登录页（上层 AuthenticationRequired 抛错路径已就位，无需额外改动）
+  - **未做**（任务量大、风险高，留待后续）：① Navigation rejected 二次探测当前页 URL，若被重定向到登录页就抛 AuthenticationRequired 触发 failover（而非熔断 PAUSED）；② check_login 调真实 RPC（/api/sns/web/v1/user/selfinfo）替换 localStorage 探测
+  - **worker 待任务 47 跑完后重启**（opencli_adapter.py 改动）
+
+- [x] 2026-09-14 断点续跑实现（canvas《抓取任务》"重试从断掉的博主/关键字开始"）
+  - 现象：restart 对 FAILED/STOPPED/PAUSED 全量重跑——重跑搜索阶段（每博主 ~17s）+ 删档重下所有未提取笔记
+  - 现状：迁移 0030（resume_state JSON 列，DB 已应用）+ spec 2026-09-12-crawl-resume-checkpoint-design.md 已就位，ORM/流程实现全缺——又一次"spec+迁移就位但实现漏写"
+  - 实现：① CrawlTask 模型加 resume_state 字段；② search.py `_checkpoint_search_progress`——每博主/关键词完成即写检查点，搜索完成置 search_completed=true + 序列化 results；③ run_crawl 开头检查 resume_state 有效即跳过搜索阶段恢复 results（"断点续跑：跳过搜索阶段"日志）；④ download_note 续跑分支 `_rebuild_staged_from_db`——同任务 DOWNLOADED 笔记从磁盘重建 images（needs_ocr=True）、OCR_DONE 笔记从 NoteImage 重建 combined_text+image_rows（needs_ocr=False），不再删档重下；⑤ 阶段 1.5 跳过 needs_ocr=False；⑥ 任务 COMPLETED 清空 resume_state
+  - 边界：其他任务/无状态笔记保持原 prepare_existing_note 语义；续跑 URL 的 xsec_token 过期 → 该篇失败继续（现有 refresh_token_pool 兜底）
+  - TDD：test_crawl_resume_state.py 5 用例先红后绿；顺带修好 test_batch_ocr_phase.py 3 个 9-12 遗留红（补账号播种 fixture，与"无账号 FAILED"改动对齐）
+  - 回归：84 passed（resume/ocr/resilience/failover/alias/trace/routing 全相关面）
+  - **worker 待任务 47 跑完后重启**（crawl_task/search/notes/models 改动）
+
+- [x] 2026-09-14 任务 47 Navigation rejected 三连修（canvas《抓取任务》"账号失效抓取失败"排查）
+  - 现象：任务 47 每次重跑都在前 3 篇笔记 Navigation rejected → 连续 3 次 → PAUSED 死循环
+  - 根因 1：`note()` 的 `xiaohongshu note` 命令漏加 `--trace retain-on-failure`（9-12 只加了 user 命令）。修复后失败点后移
+  - 根因 2：`download()` 的 `xiaohongshu download` 命令既没 --trace 也没做 /user/profile/ → /explore/ 转换（用原始 URL 导航 → SECURITY_BLOCK）
+  - 根因 3：opencli download 异步落盘——命令返回后文件仍在写入，适配器立即扫描误报"图片下载仍为空"（mtime 与报错同秒实证）
+  - 修复：① note() 加 --trace；② download() 加 _convert_to_explore_url + --trace；③ download() 加落盘轮询（settle_timeout=30s，数量连续两次扫描稳定才返回）
+  - 实测验证（12:07 run）：ps 实锤 `--profile dapsmxcw xiaohongshu note /explore/... --trace retain-on-failure`；任务不再 PAUSED（failed 30 不增）；"图片仍空" 0 条（重试+轮询成功兜底）
+  - 教训：错误日志显示的 URL 是调用方原始 URL，不代表实际导航 URL；AutoFix 提示的命令名（note/download/user）可精确定位失败命令
+  - TDD：test_opencli_adapter_blogger_notes_trace.py 扩到 8 用例（TestNoteTrace/TestDownloadTrace/TestDownloadPoll）先红后绿
+  - **worker 已重启生效**；本次运行前半段（旧代码）处理的 ~13 篇笔记图片在磁盘但 DB 标记无图，可用「立即 OCR」按钮（从磁盘重建 images）或 scripts/redownload_empty_images.py 恢复
+
+- [x] 2026-09-12 仪表盘"立即 OCR"按钮（canvas《抓取任务》问题 1）
+  - 目标：抓取任务中如果有未 OCR 的活动，可以同步开启 OCR 和 LLM 活动识别，需要展示 OCR 按钮
+  - 背景：spec 2026-09-12-dashboard-ocr-now-button-design.md 已存在（含修复部分），test_tasks_ocr_now.py 5 用例已写好，但实现完全未写（后端端点 404、前端按钮不存在）——又是"spec+测试就位但实现漏写"模式
+  - 修复：① notes.py 新增 6 个辅助函数（compute_reference_now / downloaded_images_for_note / ocr_note_images / apply_ocr_results / extract_note_activities / process_batch_parallel），并行段只跑纯函数，DB 读写全部留在调用方线程串行执行；② tasks.py 新增 POST /tasks/{id}/ocr-now 端点（不传 city= kwarg、images 从目录重建、reference_now 与流水线一致）；③ client.ts 加 ocrNow 方法；④ DashboardView.vue 加"立即 OCR"按钮（RUNNING 且 downloaded_notes > ocr_notes 时显示）
+  - TDD：后端 test_tasks_ocr_now.py 5 用例先红后绿；前端 DashboardView.spec.ts 新增 4 用例（按钮显示/隐藏/点击调用）
+  - 回归：后端 53 passed；前端 54 passed
+  - spec：docs/superpowers/specs/2026-09-12-dashboard-ocr-now-button-design.md
+  - **worker 必须重启**（notes.py / tasks.py 改动）
+
+- [x] 2026-09-12 OpenCLIAdapter 路由统一走 --profile 通道（TODO B）
+  - 目标：账号域（open_login/check_login/logout/crawl）统一走 --profile 通道，CDP env 仅在无 profile_alias 时注入，严禁双传
+  - 背景：opencli_adapter.py:228-238 原逻辑"双传都注"（注释写"向后兼容"），与 2026-09-12 下午实测结论相反——OPENCLI_CDP_ENDPOINT 对死端点静默回退默认 profile（jjm94buu，未登录小红书）
+  - 修复：① opencli_adapter.py 改互斥逻辑（`if self.cdp_endpoint and not self.profile_alias`）；② test_opencli_routing_priority.py 改断言方向（从"cdp_endpoint 优先"改为"profile_alias 优先"）
+  - TDD：test_run_with_cdp_and_profile_routes_via_profile 先红后绿，4 用例全绿
+  - 回归：44 passed（test_crawl_task_profile_alias / test_opencli_adapter_note_url_conversion / test_opencli_adapter_blogger_notes_trace / test_account_profile_binding / test_crawl_task_profile_failover / test_paused_resume_uses_account_profile）
+  - spec：docs/superpowers/specs/2026-09-12-opencli-adapter-profile-priority-design.md
+  - **worker 必须重启**（opencli_adapter.py 改动）
+
+- [x] 2026-09-12 抓取失败根因修复（canvas《抓取任务》问题 2/3）
+  - 目标：抓取全程使用账号配置的 profile（严禁回退默认 profile）+ 笔记详情走 /explore/ 路径避开 SECURITY_BLOCK + xiaohongshu user 带 --trace 绕过 Navigation rejected
+  - 根因：① crawl_task.py 4 处 profile_alias= 仍用 account.session_name 字面量（line 448/509/657/715），忽略 account.profile（dapsmxcw/u42bcdq6），opencli 找不到 xhs-account-1 别名 → 静默回退默认 profile jjm94buu（未登录）；② note() 未做 /user/profile/ → /explore/ 路径转换（memory 第 17 条声称已实现，实际未实现）；③ xiaohongshu user 未带 --trace retain-on-failure（memory 第 16 条绕过方案未落地）
+  - 修复：① crawl_task.py 4 处全部改 account_profile_alias(account)（profile 优先，回退 session_name）+ 顶部 import；② opencli_adapter.py 新增 _convert_to_explore_url 静态方法 + note() 入口调用；③ blogger_notes() 的 xiaohongshu user 命令追加 --trace retain-on-failure
+  - TDD：新增 test_crawl_task_profile_alias.py（8 用例）/ test_opencli_adapter_note_url_conversion.py（8 用例）/ test_opencli_adapter_blogger_notes_trace.py（1 用例）先红后绿
+  - 回归：54 passed / 2 failed——test_run_with_cdp_and_profile_routes_via_cdp 是 TODO B 范围（已知红）；test_verification_browser_launch_failure_does_not_override_paused 是过时测试（mock 了已删除的 open_xhs_login 调用），与本次修复无关
+  - spec：docs/superpowers/specs/2026-09-12-crawl-profile-and-path-fix-design.md
+  - **worker 必须重启**（crawl_task.py / opencli_adapter.py 改动）
+
+- [x] 2026-09-12 画布《小红书登录检测流程》12 项修复 + 封死默认 profile 回退
+  - 目标：按 Obsidian 画布需求逐条修复"打开后自动检测闭环、检测环境回填、restart PAUSED 账号通道、端口门控"，并彻底封死真实链路上所有"打开默认浏览器/默认 profile"的路径
+  - **封死默认 profile（核心）**：① `open_account_login_page` 删除 opencli fallback——CDP 直连失败直接 503，绝不静默换道（此前 GET /json/new 405 → 100% 跌进 fallback → opencli 静默回退默认 profile）；② `run_crawl` 账号全失效 PAUSED 时不再 `open_xhs_login`（系统默认 Chrome），改走 `open_account_login`（账号绑定 profile）；③ 无账号配置时 run_crawl 直接 FAILED"没有已启用的小红书账号"，不再回退默认 session xhs-crawler；④ 前端删「打开小红书登录」×2（DashboardView）与「检测登录」按钮（SettingsView）
+  - **画布条目**：块1.4/1.5 打开端口/扫码后自动轮询登录检测并刷新列表（SettingsView `pollLoginStatus`）；块1.9 仅启用账号分配端口（create/update 门控 + 停用释放、启用分配、停用账号拒绝改端口/open/check 409）；块2.2/2.4 打开后自动检测+toast；块3.2/3.3 extension-status 增加 `profile_alias/profile_connected`（opencli profile 连接检测）+ 自动建档回填；块5.1 restart PAUSED 用第一个启用账号 profile_alias 探测，未登录打开其 explore 页并返回结构化 409（`data.opened_login_page`），前端轮询登录后自动续跑
+  - TDD：新增 test_xhs_accounts_port_gating.py（10）/ test_extension_status_profile.py（6）/ test_restart_paused_account_page.py（5）先红后绿；修绿既有红测试 test_paused_resume_uses_account_profile、test_open_login_creates_tab_with_put_method（PUT 实现已由并发会话落地）、test_open_account_login_logging（补 log_sink）、test_login_preflight / test_crawl_task_resilience（补账号+改 open_account_login 断言）等
+  - 测试隔离修复（教训）：多个 open-login 测试此前依赖真实 fallback 路径，跑测试会真实执行 opencli/启动真 Chrome——已全部改造为 CDP mock 并加"严禁真实执行 opencli"的防御断言
+  - 验收：核心改动域（xhs_accounts / profile_binding / restart_paused / extension_status / port_gating / paused_resume / browser_launcher / open_account_login / login_preflight / crawl_task_resilience）**全部转绿**；前端 vitest 232/232 全绿 + build 通过；全量剩余失败全部位于并发会话进行中工作域（config.py 缺 download_batch_size/llm_parallel_workers 等字段 + 0030_crawl_tasks_resume_state 迁移未落地），与本批零交集
+  - 真实落点验证：账号 1（9223）/ 账号 2（9224）Chrome 实例运行中，explore 页落在 9223，默认 Chrome（9222）无 CDP 未运行——未再开默认浏览器
+  - **worker 已重启**（dev-worker.sh，旧 46831 已 SIGTERM，新 58249）；打包版前端 dist 已重建（15:39，无旧按钮文案），需刷新页面/重新打包生效
+  - spec：`docs/superpowers/specs/2026-09-12-canvas-login-flow-fixes-design.md`
+
 - [x] 2026-09-07 全工程时间统一北京墙钟（东八区），消灭 8 小时错位类 bug
   - 目标：存储口径从「审计字段 UTC naive + 业务时间北京墙钟 naive」两套并存统一为单一北京墙钟 naive；API datetime 出口带 `+08:00`；修复已定位的 5 处 8 小时错位（Z 后缀误标、published_at 二次 +8h、活动时间 toISOString 入库偏移、海报名 UTC、notes.py 跨口径比较）
   - 实现：新增 `app/core/timeutil.py`（`now_cn()`/`to_cn_naive`/`CN_TZ`）；16 个 models 文件 default → `now_cn()`；Alembic `0029_unify_timestamps_to_cn`（审计列 naive +8h / 带 offset 归一，业务列仅归一 offset 行，迁移前自动备份 DB 到 `data/backups/pre-0029-*.db`）；`UtcJsonResponse` → `CnJsonResponse` 补 `+08:00`；前端 `formatUtcAsShanghai` → `formatCnDateTime` + `toCnWallString`/`cnWallStamp`，活动提交/海报名/checked_at 改北京墙钟；`notes.py:314` re-extract 边界修复（UTC now → `now_cn()`）；`dashboard.py` 周起点绕行删除；`stop_recovery`/`schedule_service`/`prune_orphan_duplicates`/`diagnostics`/`archive`/`published_at` 写侧统一
@@ -1412,3 +1488,16 @@
     - spec `docs/superpowers/specs/2026-08-22-stop-stuck-recovery-design.md`（本地保留）
   - 部署：**worker + beat 必须重启**才能拉取新 task / beat_schedule（uvicorn 已 reload，API 代码改动 worker 不必重启）
   - 关联：watchdog spec `docs/superpowers/specs/2026-08-19-crawl-stop-watchdog-design.md`；历史事件：2026-08-19 task29 卡死 8h40min（watchdog 引入）→ 2026-08-22 用户反馈"老问题"（watchdog 不覆盖 in-process 长阻塞）
+
+- [x] **点击 profile 端口打开失败（画布显式 TODO）：open-login CDP /json/new PUT 修复** (2026-09-12)
+  - 目标：账号配置页点击 profile 端口，页面必须开在该账号绑定的 Chrome 实例（9223）的小红书 explore 页，而不是静默开进默认 Chrome。
+  - 根因（三层，已实证）：
+    1. 历史 500：uvicorn --reload 中间态，`xhs_accounts.py` 先带 `cdp_endpoint=` 新参数而进程内 `wait_browser_session_ready` 还是旧签名 → TypeError（reload 同步后自愈，瞬态）。
+    2. 主路径失效：`open_login` 用 `urlopen(字符串)` 发 **GET /json/new**，Chrome 111+ 强制 **PUT** → 永远 405 → 每次都跌进 opencli fallback。探针 Chrome 实测：GET=405，PUT=200。
+    3. fallback 危害：daemon 未连账号 profile（只有默认 jjm94buu）时，opencli 静默把页面开进默认 Chrome（实测 explore 出现在用户默认浏览器）。
+  - 方案：`/json/new` 改 `urllib.request.Request(..., method="PUT")`；`/json/list`、`/json/activate` 保持 GET；fallback 链路不动。新增测试 `test_open_login_creates_tab_with_put_method`（先红后绿）；15 处 `fake_urlopen` 加 Request 兼容。
+  - 验收（2026-09-12 TDD）：
+    - `pytest tests/test_xhs_accounts.py -q` → 30 passed / 2 failed（`test_run_crawl_*` 为爬虫 open_account_login 重构中间态，与本改动无关，归并行会话在办事项）
+    - 真机：open_login(账号1) 无 fallback warning；`/json/list` 9223 出现 explore；CDP 截图确认落点；默认 Chrome 无新增 tab。
+  - 部署：API 层改动，uvicorn reload 自动生效，worker 不用重启。
+  - 关联：spec `docs/superpowers/specs/2026-09-12-open-login-cdp-json-new-put-fix-design.md`；遗留：就绪门闩用 cdp_endpoint 探测（profile_alias 互斥），通过 ≠ daemon 已连账号 profile，防不住 fallback 静默改道 → 另立待办。
