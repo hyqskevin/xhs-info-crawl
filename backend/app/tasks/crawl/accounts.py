@@ -16,6 +16,16 @@ from app.services.chrome_pool import ChromeLaunchError, ChromePool, get_global_c
 from app.services.crawler import AuthenticationRequired, OpenCLIError, VerificationRequired
 
 
+def account_profile_alias(account) -> str | None:
+    """账号的 opencli profile 别名：显式绑定 profile 优先，否则 session_name；默认 session（id=None）返回 None。
+
+    spec: docs/superpowers/specs/2026-09-12-account-profile-binding-design.md §3
+    """
+    if getattr(account, "id", None) is None:
+        return None
+    return getattr(account, "profile", None) or account.session_name
+
+
 def load_xhs_accounts(db) -> list:
     """加载已启用的 XhsAccount 列表，按 priority 升序、id 升序排列。
 
@@ -114,22 +124,33 @@ def wait_for_login(adapter, settings, timeout=None) -> bool:
         time.sleep(max(interval, 0))
 
 
-def open_account_login(adapter, settings, session_name=None) -> bool:
+def open_account_login(adapter, settings, session_name=None, log_sink=None) -> bool:
     """在指定账号（adapter 已带其 cdp_endpoint 路由）上打开小红书登录页，让用户扫码。
 
     复用 opencli ``browser <session> open <url> --window foreground``。
-    失败返回 False 不抛错（上层可回退到 open_xhs_login）。
+    失败返回 False 不抛错；log_sink 非空时记录失败原因（2026-09-11 spec：
+    此前失败被静默吞掉 → PAUSED 后 fallback 打开系统默认 Chrome，用户看到
+    "默认 profile 在登录"却不知道真正原因）。
     """
+    session = session_name or adapter.session
+
+    def _log(msg: str) -> None:
+        if log_sink is not None:
+            log_sink(f"账号 {session} 打开登录页失败：{msg}")
+
     try:
-        session = session_name or adapter.session
-        return bool(
-            adapter.run(
-                ["browser", session, "open", settings.xhs_login_url, "--window", "foreground"],
-                enforce_execution=False,
-                timeout=15,
-            )
+        result = adapter.run(
+            ["browser", session, "open", settings.xhs_login_url, "--window", "foreground"],
+            enforce_execution=False,
+            timeout=15,
         )
-    except (OpenCLIError, AuthenticationRequired, VerificationRequired):
+        if not result:
+            _log("browser open 返回空结果")
+            return False
+        return True
+    except (OpenCLIError, AuthenticationRequired, VerificationRequired) as exc:
+        _log(f"{type(exc).__name__}: {exc}")
         return False
-    except Exception:  # noqa: BLE001 - 打开登录页失败不阻断切换
+    except Exception as exc:  # noqa: BLE001 - 打开登录页失败不阻断切换
+        _log(f"未知异常 {type(exc).__name__}: {exc}")
         return False
