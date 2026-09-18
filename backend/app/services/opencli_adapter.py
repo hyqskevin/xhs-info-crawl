@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
@@ -230,11 +231,11 @@ class OpenCLIAdapter:
         if self.profile_alias:
             cmd += ["--profile", self.profile_alias]
         cmd += list(args)
-        # 注入 OPENCLI_CDP_ENDPOINT（如有）让 opencli 路由到指定 Chrome 实例。
-        # profile_alias 通道已能完美隔离,所以 profile_alias 已设时不强制再写 CDP env;
-        # 但保留二者都设的可能性（向后兼容）→ 只要 cdp_endpoint 存在就仍写 env。
+        # 路由互斥：--profile 是主路由（账号域统一走此通道），
+        # OPENCLI_CDP_ENDPOINT 仅在无 profile_alias 时注入（向后兼容默认 session）。
+        # 双传会被 opencli v1.8.5 的 --profile 抢占，且 CDP env 对死端点静默回退默认 profile。
         proc_env = None
-        if self.cdp_endpoint:
+        if self.cdp_endpoint and not self.profile_alias:
             proc_env = {**os.environ, "OPENCLI_CDP_ENDPOINT": self.cdp_endpoint}
         try:
             proc = subprocess.Popen(
@@ -374,6 +375,13 @@ class OpenCLIAdapter:
             # 兼容:把 uid 映射成 user_id（与 fetch_my_user_id 输出同名,调用方少一层 .get("uid")）
             if "uid" in raw and "user_id" not in raw:
                 raw = {**raw, "user_id": raw["uid"]}
+            # 校验 expiredAt：小红书 SPA 返回的 token 是带过期时间的，仅靠"有 token"判登录不可靠
+            # （任务 47 2026-09-14 实测：token 过期后仍 logged_in=true → SECURITY_BLOCK）
+            if raw.get("logged_in") is True:
+                expired_at = raw.get("expiredAt")
+                expired_reason = _is_token_expired(expired_at)
+                if expired_reason:
+                    return {**raw, "logged_in": False, "reason": expired_reason, "user_id": None}
             return raw
         if isinstance(raw, str):
             try:
@@ -381,6 +389,11 @@ class OpenCLIAdapter:
                 if isinstance(parsed, dict):
                     if "uid" in parsed and "user_id" not in parsed:
                         parsed = {**parsed, "user_id": parsed["uid"]}
+                    if parsed.get("logged_in") is True:
+                        expired_at = parsed.get("expiredAt")
+                        expired_reason = _is_token_expired(expired_at)
+                        if expired_reason:
+                            return {**parsed, "logged_in": False, "reason": expired_reason, "user_id": None}
                     return parsed
                 return {"logged_in": False, "reason": "eval_unexpected_type"}
             except Exception:
@@ -467,22 +480,34 @@ class OpenCLIAdapter:
             return items[:self.settings.xhs_search_target_count]
         finally:
             self._close_browser_tab()
+
+    @staticmethod
+    def _convert_to_explore_url(url: str) -> str:
+        """把 /user/profile/{uid}/{nid}?xsec_token=... 改写成 /explore/{nid}?xsec_token=...
+
+        小红书对 /user/profile/ 路径的笔记详情页 SECURITY_BLOCK（2026-09-12 实测），
+        /explore/ 路径正常。保留 query string（含 xsec_token）。
+        """
+        match = re.match(
+            r'^(https?://[^/]+)/user/profile/[^/?]+/([^/?]+)(\?.*)?$',
+            url,
+        )
+        if not match:
+            return url
+        base, note_id, query = match.group(1), match.group(2), match.group(3) or ''
+        return f'{base}/explore/{note_id}{query}'
+
     def note(self,url:str)->dict[str,Any]:
         if not url or not url.strip():
             raise OpenCLIError(f'note: 笔记 url 为空，无法抓取详情')
+        url = self._convert_to_explore_url(url)
         self.check_login()
         try:
-            self.run(['browser',self.session,'open',url,'--window','background'])
-            self.run(['browser',self.session,'wait','time','2'])
-            previous=0; stagnant=0
-            for _ in range(self.settings.xhs_detail_scroll_max_rounds):
-                height=int(self.run(['browser',self.session,'eval','document.documentElement.scrollHeight']) or 0)
-                stagnant=stagnant+1 if height<=previous else 0
-                if stagnant>=self.settings.xhs_scroll_stagnant_rounds: break
-                previous=height
-                self.run(['browser',self.session,'scroll','down','--amount',str(self.settings.xhs_scroll_pixels)])
-                self.run(['browser',self.session,'wait','time','1'])
-            return self.normalize_note(self.run(['xiaohongshu','note',url,'-f','json','--window','background']))
+            # 不再显式 `browser open + wait + scroll`：xiaohongshu note 是 Browser:yes 命令
+            # 自带开 tab + 抓详情 + 关 tab（--keep-tab 默认 false）。显式 open 会与它内部
+            # 开的 tab 共存 → canvas 2026-09-14 实测的"打开两次 tab"问题。
+            # 懒加载兜底交给 download() 的轮询机制（opencli download 命令也会自带开 tab）。
+            return self.normalize_note(self.run(['xiaohongshu','note',url,'-f','json','--window','background','--trace','retain-on-failure']))
         finally:
             self._close_browser_tab()
     def blogger_notes(self, username: str, profile_url: str = "") -> list[dict[str,Any]]:
@@ -514,7 +539,7 @@ class OpenCLIAdapter:
         last_without_token = 0
         # 最多重试 3 次（首次 + 2 次重试），让 opencli 有机会在 tab 暖好后注入 xsec_token
         for attempt in range(1, 4):
-            results = self.run(['xiaohongshu', 'user', user_id, '-f', 'json', '--window', 'background']) or []
+            results = self.run(['xiaohongshu', 'user', user_id, '-f', 'json', '--window', 'background', '--trace', 'retain-on-failure']) or []
             notes = []
             without_token = 0
             for item in results:
@@ -552,11 +577,65 @@ class OpenCLIAdapter:
             # opencli 真的返回 0 条 —— 博主本身可能没笔记，正常返回空
             return []
         return notes[:self.settings.xhs_search_target_count]
-    def download(self,url:str,output_dir:Path)->list[Path]:
+    def download(self,url:str,output_dir:Path,*,settle_timeout:float=30.0)->list[Path]:
         if not url or not url.strip():
             raise OpenCLIError(f'download: 笔记 url 为空，无法下载图片')
+        url = self._convert_to_explore_url(url)
         self.check_login(); output_dir.mkdir(parents=True,exist_ok=True)
         before={path.resolve() for path in output_dir.rglob('*') if path.is_file()}
-        self.run(['xiaohongshu','download',url,'--output',str(output_dir),'-f','json','--window','background'])
+        self.run(['xiaohongshu','download',url,'--output',str(output_dir),'-f','json','--window','background','--trace','retain-on-failure'])
+        # opencli download 异步落盘：命令返回后文件可能仍在写入（2026-09-14 任务47 实测，
+        # 图片 mtime 与适配器扫描同一秒 → 扫空误报）。轮询直到数量稳定或超时。
+        import time
         suffixes={'.jpg','.jpeg','.png','.webp','.bmp'}
-        return sorted(path for path in output_dir.rglob('*') if path.is_file() and path.resolve() not in before and path.suffix.lower() in suffixes)
+        def _new_files()->list[Path]:
+            return sorted(p for p in output_dir.rglob('*') if p.is_file() and p.resolve() not in before and p.suffix.lower() in suffixes)
+        deadline=time.monotonic()+max(settle_timeout,0)
+        new_files=_new_files()
+        last_count=len(new_files)
+        while time.monotonic()<deadline:
+            time.sleep(1)
+            new_files=_new_files()
+            if new_files and len(new_files)==last_count:
+                break  # 连续两次扫描数量一致 → 落盘完成
+            last_count=len(new_files)
+        return new_files
+
+
+def _is_token_expired(expired_at) -> str | None:
+    """判断 token 是否已过期或缺失 expiredAt；返 None 表示未过期，否则返 reason 字符串。
+
+    expired_at 可能是毫秒时间戳（小红书 SPA 返回的 expiredAt 是 ms）也可能是 ISO 字符串。
+    无 expiredAt 字段 → 保守判 token_expired_unknown（任务 47 2026-09-14 实测：过期 token 仍被判登录）。
+    """
+    if expired_at is None:
+        return "token_expired_unknown"
+    expiry_dt = None
+    try:
+        if isinstance(expired_at, (int, float)):
+            expiry_dt = datetime.fromtimestamp(
+                expired_at / 1000.0 if expired_at > 1e12 else expired_at,
+                tz=timezone.utc,
+            )
+        elif isinstance(expired_at, str):
+            text = expired_at.strip()
+            if not text:
+                return "token_expired_unknown"
+            try:
+                expiry_dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                try:
+                    expiry_dt = datetime.fromtimestamp(
+                        float(text) / 1000.0 if float(text) > 1e12 else float(text),
+                        tz=timezone.utc,
+                    )
+                except (ValueError, TypeError):
+                    return "token_expired_unknown"
+    except (ValueError, TypeError, OSError):
+        return "token_expired_unknown"
+    if expiry_dt is None:
+        return "token_expired_unknown"
+    # 小红书 token 实际有效期远小于脚本申报值；提前 24h 判过期避免抓取中段才发现
+    if datetime.now(timezone.utc) >= expiry_dt - timedelta(hours=24):
+        return "token_expired"
+    return None
