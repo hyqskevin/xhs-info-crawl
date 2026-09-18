@@ -15,6 +15,12 @@ from app.models.config import Blogger, City
 from app.core.config import get_settings
 from app.services.crawler import AuthenticationRequired
 from app.services.opencli_adapter import OpenCLIAdapter
+from app.tasks.crawl.notes import (
+    StagedNote,
+    compute_reference_now,
+    downloaded_images_for_note,
+    process_batch_parallel,
+)
 router=APIRouter(prefix='/tasks',tags=['tasks']); Admin=Annotated[dict,Depends(require_admin)]; DB=Annotated[Session,Depends(get_db)]
 class CrawlIn(BaseModel):
     type: str = 'mixed'
@@ -149,10 +155,32 @@ def restart(task_id:int,_:Admin,db:DB):
         if not city:
             raise HTTPException(422, '原任务城市已停用')
     if task.status == 'PAUSED':
-        try:
-            OpenCLIAdapter(get_settings()).check_login()
-        except AuthenticationRequired as exc:
-            raise HTTPException(409,'AUTH_REQUIRED') from exc
+        # 画布块5.1（2026-09-12）：严禁默认 adapter（默认 profile 永远 AUTH_REQUIRED 的老 bug）。
+        # 有账号配置 → 用第一个启用账号的绑定 profile 探测；未登录 → 打开该账号
+        # explore 页并返回结构化 409（data.opened_login_page 供前端轮询自动续跑）。
+        from app.models.xhs_account import XhsAccount
+        from app.tasks.crawl.accounts import account_profile_alias
+        accounts = db.scalars(select(XhsAccount).order_by(XhsAccount.priority, XhsAccount.id)).all()
+        if accounts:
+            enabled_accounts = [a for a in accounts if a.enabled]
+            if not enabled_accounts:
+                raise HTTPException(409,'没有启用的账号，请先在账号配置中启用')
+            account = enabled_accounts[0]
+            adapter = OpenCLIAdapter(get_settings(), session=account.session_name, profile_alias=account_profile_alias(account))
+            try:
+                adapter.check_login(timeout=8)
+                account.login_status='logged_in'; db.commit()
+            except AuthenticationRequired:
+                from app.core.json_response import CnJsonResponse
+                from app.api.v1.xhs_accounts import open_account_login_page
+                open_account_login_page(get_settings(), db, account)
+                return CnJsonResponse(status_code=409, content={'code':409,'message':'AUTH_REQUIRED','data':{'opened_login_page':True,'account_id':account.id,'account_name':account.name,'cdp_port':account.cdp_port}})
+        else:
+            # 无任何账号配置 → 老链路兼容：默认 adapter
+            try:
+                OpenCLIAdapter(get_settings()).check_login()
+            except AuthenticationRequired as exc:
+                raise HTTPException(409,'AUTH_REQUIRED') from exc
     if task.status == 'FAILED': task.failed_notes=0
     was_failed = task.status == 'FAILED'
     task.status='PENDING';task.run_token=str(uuid4());task.error_message=None;task.current_stage=None;task.current_note=None;task.finished_at=None
@@ -193,6 +221,52 @@ def stop(task_id:int,_:Admin,db:DB):
     db.add(TaskLog(task_id=task.id,level='INFO',message=f'已请求停止抓取（状态置为 {task.status}, 子进程已 kill={pid_killed}）',created_at=now_cn()))
     db.commit();db.refresh(task)
     return {'code':202,'message':'success','data':dump(task)}
+
+
+@router.post('/{task_id}/ocr-now')
+def ocr_now(task_id: int, _: Admin, db: DB):
+    """立即对已下载笔记执行 OCR（不中断下载）。
+
+    spec: docs/superpowers/specs/2026-09-12-dashboard-ocr-now-button-design.md
+    """
+    from app.models.note import Note
+
+    task = db.get(CrawlTask, task_id)
+    if not task:
+        raise HTTPException(404, '任务不存在')
+
+    # 查询已下载但未 OCR 的笔记
+    notes = list(db.scalars(
+        select(Note).where(Note.task_id == task_id, Note.status == 'DOWNLOADED')
+    ).all())
+
+    if not notes:
+        return {'code': 200, 'message': 'success', 'data': {'ocr_count': 0}}
+
+    settings = get_settings()
+    started_at = task.started_at or now_cn()
+
+    # 构造 StagedNote 列表（spec 修复部分：不传 city= kwarg；images 从目录重建；reference_now 与流水线一致）
+    staged_list = []
+    for note in notes:
+        images = downloaded_images_for_note(
+            settings, started_at, task.id, note.city_code, note.platform_note_id
+        )
+        staged_list.append(StagedNote(
+            note=note,
+            combined_text='',
+            reference_now=compute_reference_now(note.published_at, started_at),
+            started_at=started_at,
+            image_rows=[],
+            images=images,
+        ))
+
+    # 并行处理（OCR + LLM 提取）
+    process_batch_parallel(db, task, staged_list, settings)
+
+    return {'code': 200, 'message': 'success', 'data': {'ocr_count': len(staged_list)}}
+
+
 @router.get('/{task_id}/logs')
 def logs(task_id:int,_:Admin,db:DB): return {'code':200,'message':'success','data':[dump(x) for x in db.scalars(select(TaskLog).where(TaskLog.task_id==task_id).order_by(TaskLog.id)).all()]}
 
