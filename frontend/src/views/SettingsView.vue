@@ -38,7 +38,6 @@ const dialog = ref(false)
 const editingId = ref<number | null>(null)
 const enrichingId = ref<number | null>(null)
 const importingBloggers = ref(false)
-const checkingLoginId = ref<number | null>(null)
 const checkingEnvId = ref<number | null>(null)
 const openingLoginId = ref<number | null>(null)
 // 5 个 tab 各自独立的 selection；切换 tab 时不会残留。
@@ -183,31 +182,40 @@ async function batchRemove() {
   }
 }
 
-async function checkLogin(row: any) {
-  checkingLoginId.value = row.id
-  try {
-    const res = await api.checkXhsAccountLogin(row.id)
-    const data = res.data.data || {}
-    const idx = rows.value.findIndex((r) => r.id === row.id)
-    if (idx !== -1) {
-      rows.value[idx] = { ...rows.value[idx], ...data }
+function mergeRowData(row: any, data: any) {
+  const idx = rows.value.findIndex((r) => r.id === row.id)
+  if (idx !== -1) rows.value[idx] = { ...rows.value[idx], ...data }
+}
+
+// 打开后自动检测闭环（画布块1.4/2.2）：每 5s 探测一次，最多 24 次。
+// 每次响应都合并回行数据——登录状态、profile 自动建档回填、platform_user_id 随 _dump 返回。
+async function pollLoginStatus(row: any, maxAttempts = 24) {
+  for (let i = 0; i < maxAttempts; i++) {
+    try {
+      const res = await api.checkXhsAccountLogin(row.id)
+      const data = res.data.data || {}
+      mergeRowData(row, data)
+      if (data.logged_in) {
+        ElMessage.success(`「${row.name}」已登录${data.platform_user_id ? `（ID ${data.platform_user_id}）` : ''}`)
+        return
+      }
+    } catch {
+      // 单次探测失败（Chrome 刚启动/扩展未就绪）继续下一轮
     }
-    const meta = loginStatusOf(data.login_status || row.login_status)
-    ElMessage.success(`「${row.name}」${meta.label}`)
-  } catch (error: any) {
-    const reason = error.response?.data?.message || error.response?.data?.detail || '检测登录失败'
-    ElMessage.error(reason)
-  } finally {
-    checkingLoginId.value = null
+    await new Promise((r) => setTimeout(r, 5000))
   }
+  ElMessage.warning(`「${row.name}」未检测到登录，请在该窗口完成扫码，稍后点「检测环境」确认`)
 }
 
 async function openProfilePort(row: any) {
   // 点击端口在前台打开该账号绑定的 Chrome profile 实例（复用 open-login 拉起链路）
   openingLoginId.value = row.id
   try {
-    await api.openXhsAccountLogin(row.id)
-    ElMessage.success(`已打开「${row.name}」的 Chrome（端口 ${row.cdp_port}）`)
+    const res = await api.openXhsAccountLogin(row.id)
+    const port = res.data.data?.port ?? row.cdp_port
+    ElMessage.success(`已打开「${row.name}」的 Chrome（端口 ${port}），正在自动检测登录…`)
+    await load()
+    await pollLoginStatus(row)
   } catch (error: any) {
     const reason =
       error.response?.data?.message ||
@@ -224,14 +232,11 @@ async function openLogin(row: any) {
   // cookie 写入该账号的 user-data-dir，下次抓取直接复用，不会串号。
   openingLoginId.value = row.id
   try {
-    await api.openXhsAccountLogin(row.id)
-    ElMessage.success(
-      `「${row.name}」Chrome 已打开，请在该窗口完成扫码登录`,
-    )
-    // 提示用户：登录完成后点"检测登录"刷新状态
-    setTimeout(() => {
-      void load()
-    }, 500)
+    const res = await api.openXhsAccountLogin(row.id)
+    const port = res.data.data?.port ?? row.cdp_port
+    ElMessage.success(`「${row.name}」Chrome 已打开（端口 ${port}），请在该窗口完成扫码登录`)
+    await load()
+    await pollLoginStatus(row)
   } catch (error: any) {
     const reason =
       error.response?.data?.message ||
@@ -248,11 +253,14 @@ async function checkExtensionEnv(row: any) {
   try {
     const res = await api.xhsAccountExtensionStatus(row.id)
     const d = res.data.data || {}
+    // 合并回列表：未绑定 profile 时后端已自动建档回填（画布块3.3）
+    mergeRowData(row, d)
     const parts = [
       d.chrome_running ? 'Chrome 运行中' : 'Chrome 未运行',
       d.extension_installed ? '扩展已加载' : '扩展未加载',
+      `opencli 插件${d.profile_connected ? '已连接' : '未连接'}`,
     ]
-    if (d.chrome_running && d.extension_installed) {
+    if (d.chrome_running && d.extension_installed && d.profile_connected) {
       ElMessage.success(`「${row.name}」${parts.join('，')}（端口 ${d.cdp_port}）`)
     } else {
       ElMessage.warning(`「${row.name}」${parts.join('，')}。可点「扫码登录」重新打开实例`)
@@ -447,7 +455,6 @@ onMounted(load)
       <ElTableColumn label="操作" min-width="360" class-name="action-column">
         <template #default="scope">
           <ElButton text type="primary" :loading="openingLoginId === scope.row.id" @click="openLogin(scope.row)">扫码登录</ElButton>
-          <ElButton text type="primary" :loading="checkingLoginId === scope.row.id" @click="checkLogin(scope.row)">检测登录</ElButton>
           <ElButton text type="primary" :loading="checkingEnvId === scope.row.id" @click="checkExtensionEnv(scope.row)">检测环境</ElButton>
           <ElButton text type="primary" :icon="Edit" @click="open(scope.row)">编辑</ElButton>
           <ElButton text type="danger" :icon="Delete" @click="remove(scope.row)">删除</ElButton>
@@ -663,7 +670,7 @@ onMounted(load)
           type="info"
           show-icon
           :closable="false"
-          title="新增后请点击该行的「检查登录」拉起浏览器扫码登录"
+          title="新增后请点击该行的「扫码登录」拉起浏览器，扫码后自动检测登录状态"
           description="系统会自动按账号名称生成唯一的 Session 名（xhs-<账号名>，重名追加 -2/-3），无需手动填写。"
         />
       </template>
