@@ -101,20 +101,37 @@ def cdp_has_extension(port: int, timeout: float = 2.0, extension_id: str = BROWS
     return any(str(t.get("url", "")).startswith(prefix) for t in targets if isinstance(t, dict))
 
 
-def wait_browser_session_ready(settings: Settings, session_name: str, timeout_s: float = 15.0) -> bool:
+def wait_browser_session_ready(
+    settings: Settings,
+    session_name: str,
+    timeout_s: float = 15.0,
+    *,
+    cdp_endpoint: str | None = None,
+    profile_alias: str | None = None,
+) -> bool:
     """轮询 ``browser <session> state`` 直到扩展响应（Chrome 新启动后有时序延迟）。
 
     ChromePool.acquire 启动 Chrome 后，Browser Bridge 扩展需几秒才连上 opencli daemon，
     此间所有 browser 命令都会 OpenCLITimeout。调用方（扫码登录/打开登录页）应先等就绪。
 
     返回 True=就绪；False=超时仍无响应（调用方返回 503 提示用户稍后重试）。
+
+    cdp_endpoint / profile_alias 必须透传给 OpenCLIAdapter：不透传时探测落在默认 Chrome
+    （永远在线）→ 假阳性就绪 → 静默改道默认 profile。spec 2026-09-12-auto-profile-binding §3。
     """
     import time
 
     from app.services.crawler import OpenCLIError, OpenCLITimeout
     from app.services.opencli_adapter import OpenCLIAdapter
 
-    adapter = OpenCLIAdapter(settings, session=session_name)
+    adapter = OpenCLIAdapter(
+        settings,
+        session=session_name,
+        cdp_endpoint=cdp_endpoint,
+        # 仅在无 cdp_endpoint 时透传 profile_alias；双传会同时注入 --profile 与 CDP env，
+        # 触发 spec 2026-09-12-auto-profile-binding §3 要封死的静默改道路径。
+        profile_alias=None if cdp_endpoint else profile_alias,
+    )
     deadline = time.monotonic() + max(timeout_s, 0)
     while True:
         try:

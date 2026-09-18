@@ -71,14 +71,22 @@ def _extract_first_profile(daemon_status_text: str) -> str | None:
     输出格式(>=v1.8.5)：
         Daemon: running (PID 2423)
         Extension: connected (v1.0.22)
-        Profiles: jjm94buu v1.0.22
+        Profiles: jjm94buu dapsmxcw u42bcdq6
         Port: 19825
+
+    优先取 xhs-account-* 的 profile（任务绑定账号），
+    而不是第一个（可能是默认未登录 profile）。
     """
     for line in (daemon_status_text or "").splitlines():
         s = line.strip()
         if s.startswith("Profiles:"):
             parts = s.split(":", 1)[1].strip().split()
-            return parts[0] if parts and parts[0] else None
+            if not parts:
+                return None
+            for p in parts:
+                if p.startswith("xhs-account-"):
+                    return p
+            return parts[0]
     return None
 
 
@@ -94,39 +102,30 @@ def open_xhs_login_via_opencli(
 
     返回 ``(url, source)``：
     - source=``opencli``：成功通过 ``opencli browser <profile> open <url>`` 打开
-    - source=``system_chrome_fallback``：fallback 到系统 Chrome(open_xhs_login)
 
-    触发 fallback 的条件：
-    - opencli 二进制找不到
-    - ``opencli daemon status`` 失败或超时
-    - daemon status 输出解析不到 profile
-    - ``opencli browser <profile> open`` 调用本身失败(此情况 raise BrowserLaunchError)
+    2026-09-12 收紧：opencli 不可用/未连 profile 时**不再 fallback 到系统 Chrome**
+    （用户实测：系统默认浏览器与账号 Chrome 实例无关，打开它只会误导用户）。
+    一律 BrowserLaunchError 引导用户走账号配置页。
     """
     url = settings.xhs_login_url
     bin_path = _resolve_opencli_bin(settings)
     if not bin_path:
-        logger.info("opencli 不在 PATH,fallback 到系统 Chrome")
-        open_xhs_login(settings, platform_name=platform_name, run=fallback_runner or run)
-        return url, "system_chrome_fallback"
+        raise BrowserLaunchError(
+            f"opencli 不在 PATH，无法打开账号 Chrome 实例；请到 配置中心→账号配置 点「扫码登录」（不会打开系统默认浏览器）"
+        )
 
     status_runner = daemon_status_runner or run
     try:
         status_proc = status_runner([bin_path, "daemon", "status"], timeout=5)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.warning("opencli daemon status 调用失败 (%s),fallback 到系统 Chrome", exc)
-        open_xhs_login(settings, platform_name=platform_name, run=fallback_runner or run)
-        return url, "system_chrome_fallback"
+        raise BrowserLaunchError(f"opencli daemon status 调用失败：{exc}，请先启动 daemon：opencli daemon start") from exc
 
     if getattr(status_proc, "returncode", 1) != 0:
-        logger.warning("opencli daemon status rc=%s,fallback 到系统 Chrome", status_proc.returncode)
-        open_xhs_login(settings, platform_name=platform_name, run=fallback_runner or run)
-        return url, "system_chrome_fallback"
+        raise BrowserLaunchError(f"opencli daemon 未运行（rc={status_proc.returncode}），请先启动：opencli daemon start")
 
     profile = _extract_first_profile(getattr(status_proc, "stdout", "") or "")
     if not profile:
-        logger.info("opencli daemon 未连任何 profile,fallback 到系统 Chrome")
-        open_xhs_login(settings, platform_name=platform_name, run=fallback_runner or run)
-        return url, "system_chrome_fallback"
+        raise BrowserLaunchError("opencli daemon 未连任何 profile，请先在 配置中心→账号配置 点击「扫码登录」打开对应 Chrome 实例")
 
     try:
         run([bin_path, "browser", profile, "open", url], timeout=15)

@@ -96,8 +96,9 @@ class ChromeInstance:
 class ChromePool:
     """管理 Chrome 实例的生命周期。
 
-    用法：
-        pool = ChromePool(chrome_bin=..., base_user_data_dir=Path('./data/chrome-pool'))
+    用法（base_user_data_dir 必须传绝对路径——用 Settings.chrome_user_data_dir，
+    它已被 Settings validator 归一化锚定项目根；相对路径会随 CWD 漂移到错误目录）：
+        pool = ChromePool(chrome_bin=..., base_user_data_dir=settings.chrome_user_data_dir)
         a = pool.acquire('xhs-a')  # 启动 Chrome for 账号 A
         b = pool.acquire('xhs-b')  # 启动 Chrome for 账号 B
         ... # crawler 通过 a.cdp_endpoint 发请求
@@ -152,11 +153,22 @@ class ChromePool:
         """
         if session_name in self._instances:
             inst = self._instances[session_name]
-            if inst.alive():
+            # adopted 实例（process=None，非本进程启动）的 alive() 永远 True，
+            # 必须用 CDP 探测真实存活——否则实例被外部 kill 后 acquire 返回死实例，
+            # CDP 直连死端口 → Connection refused（2026-09-12 现场：关闭实例后
+            # 点打开登录页 503，acquire 因 adopted 记录误判存活而不重启）
+            if inst.process is None:
+                from app.services.opencli_extension import cdp_version_ok
+                if cdp_version_ok(inst.port):
+                    return inst
+                # 死实例：移除记录，走下面重新启动
+                self._instances.pop(session_name, None)
+            elif inst.alive():
                 return inst
-            # 已死：清理 + 重新启动
-            self._safe_kill(inst.process)
-            self._instances.pop(session_name, None)
+            else:
+                # 已死：清理 + 重新启动
+                self._safe_kill(inst.process)
+                self._instances.pop(session_name, None)
 
         if not Path(self._chrome_bin).exists():
             # 懒解析：自动检测 chrome_bin（PATH 名 / 平台常见安装位置）
