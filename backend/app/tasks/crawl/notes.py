@@ -127,6 +127,7 @@ class StagedNote:
     started_at: datetime
     image_rows: list[tuple]
     images: list = field(default_factory=list)
+    needs_ocr: bool = True
 
 
 def cleanup_incomplete_note(db, source_url: str) -> None:
@@ -223,6 +224,11 @@ def download_note(
         log(db, task.id, "ERROR", f"city_code 不在 cities 表：{city!r}，跳过该笔记 url={note_url}")
         task.skipped_activities += 1
         return None
+    # 断点续跑（spec: 2026-09-12-crawl-resume-checkpoint §3.4 简化方案）：
+    # 同任务已 DOWNLOADED/OCR_DONE 的笔记不删档重下，从 DB + 磁盘重建 StagedNote
+    resumed = _rebuild_staged_from_db(db, task, note_url, settings)
+    if resumed is not None:
+        return resumed
     if prepare_existing_note(db, note_url):
         return None
 
@@ -472,3 +478,217 @@ def process_note(db, task: CrawlTask, run_token: str, city: str, item: dict, ada
     else:
         extracted = extract_activities(staged.combined_text, staged.reference_now, None)
     return extract_and_save(db, task, run_token, staged, extracted, settings)
+
+
+# ── ocr-now 端点辅助函数（spec: 2026-09-12-dashboard-ocr-now-button-design.md 修复部分）──────
+
+
+def _rebuild_staged_from_db(db, task: CrawlTask, note_url: str, settings) -> StagedNote | None:
+    """断点续跑：同任务 DOWNLOADED/OCR_DONE 笔记从 DB + 磁盘重建 StagedNote，跳过重新下载。
+
+    - DOWNLOADED：图片按确定性布局从磁盘重建，needs_ocr=True（进阶段 1.5 正常 OCR）；
+      磁盘无图返回 None（走原路径删档重下）。
+    - OCR_DONE：combined_text 从 NoteImage.ocr_text 重建，needs_ocr=False（跳过阶段 1.5），
+      image_rows 从 NoteImage 行恢复（归档需要）。
+    - 其他状态/其他任务的笔记返回 None，保持原语义。
+    """
+    from app.services.note_identity import extract_platform_note_id as _epid
+
+    platform_note_id = _epid(note_url)
+    if not platform_note_id:
+        return None
+    note = db.scalar(select(Note).where(Note.platform_note_id == platform_note_id))
+    if note is None or note.task_id != task.id:
+        return None
+    if note.status not in ("DOWNLOADED", "OCR_DONE"):
+        return None
+
+    started_at = task.started_at or now_cn()
+    if note.status == "OCR_DONE":
+        rows = list(db.scalars(
+            select(NoteImage).where(NoteImage.note_id == note.id).order_by(NoteImage.id)
+        ).all())
+        data_dir = settings.data_dir.resolve()
+        image_rows: list[tuple] = []
+        ocr_texts: list[str] = []
+        for index, row in enumerate(rows, 1):
+            image_rows.append((data_dir / row.storage_key, row))
+            if row.ocr_text:
+                ocr_texts.append(f"[IMAGE {index}]\n{row.ocr_text}")
+        combined_text = f"标题：{note.title}\n正文：{note.content}\n" + "\n".join(ocr_texts)
+        log(db, task.id, "INFO", f"断点续跑：笔记已 OCR，跳过下载与 OCR [{note_url}]")
+        return StagedNote(
+            note=note,
+            combined_text=combined_text,
+            reference_now=compute_reference_now(note.published_at, started_at),
+            started_at=started_at,
+            image_rows=image_rows,
+            images=[],
+            needs_ocr=False,
+        )
+    # DOWNLOADED：从磁盘重建图片
+    images = downloaded_images_for_note(settings, started_at, task.id, note.city_code, note.platform_note_id)
+    if not images:
+        return None
+    log(db, task.id, "INFO", f"断点续跑：笔记已下载，跳过下载 [{note_url}]")
+    return StagedNote(
+        note=note,
+        combined_text="",
+        reference_now=compute_reference_now(note.published_at, started_at),
+        started_at=started_at,
+        image_rows=[],
+        images=images,
+        needs_ocr=True,
+    )
+
+
+def compute_reference_now(published_at: datetime | None, started_at: datetime) -> datetime:
+    """计算 reference_now（活动日期推断基准）。
+
+    与 download_note 语义一致：发布当天（CST）归零 − 2 天。
+    """
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    _CST = ZoneInfo("Asia/Shanghai")
+
+    def _to_local_midnight(value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(hour=0, minute=0, second=0, microsecond=0)
+        local = value.astimezone(_CST).replace(tzinfo=None)
+        return local.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    base_day = _to_local_midnight(published_at) if published_at else _to_local_midnight(started_at)
+    return base_day - timedelta(days=2)
+
+
+def downloaded_images_for_note(settings, started_at: datetime, task_id: int, city_code: str, platform_note_id: str) -> list:
+    """按 download_note 的确定性布局重建已下载图片列表。
+
+    布局：archive_dir/<city>/<iso_week>/task-<id>/.downloads/<platform_note_id>/
+    2026-09-12 实测：opencli adapter 会在传入目录下再建一层 <platform_note_id>/ 子目录，
+    图片实际是 .downloads/<id>/<id>/<id>_N.jpg 双层嵌套。
+    """
+    from app.services.archive import archive_task_folder
+
+    folder = archive_task_folder(settings.archive_dir, started_at, task_id, city_code)
+    download_dir = folder / ".downloads" / platform_note_id
+    if not download_dir.exists():
+        return []
+    # rglob 覆盖双层嵌套（.downloads/<id>/<id>/<id>_N.jpg）
+    return sorted(p for p in download_dir.rglob("*") if p.is_file())
+
+
+def ocr_note_images(images: list, settings, workers: int | None = None) -> list[dict]:
+    """纯 OCR，无 DB，参数全部可 pickle。
+
+    ocr_enabled=False 返回全 disabled 结果。引擎用 PaddleOCREngine 进程内单例
+    （子进程 worker 首次调用各自加载一次）。
+    """
+    if not settings.ocr_enabled:
+        return [{"text": "", "status": "disabled", "error": ""} for _ in images]
+    ocr = OCRService(PaddleOCREngine(settings), settings.ocr_min_confidence)
+    return ocr.process_batch(
+        images,
+        workers=workers or settings.ocr_parallel_workers,
+        attempts=settings.pipeline_stage_max_retries,
+        delay=settings.pipeline_stage_retry_delay_seconds,
+    )
+
+
+def apply_ocr_results(db, task: CrawlTask, staged: StagedNote, results: list[dict], settings) -> bool:
+    """主线程写回 NoteImage 行 / combined_text / note.status / task.ocr_notes 并 commit。
+
+    幂等守卫：apply 前按 Note.id 重查 status，非 DOWNLOADED（已被按钮或 worker
+    另一批处理）→ 跳过并记 log，返回 False——解决按钮与 worker 内存 batch 双写。
+    """
+    note = db.get(Note, staged.note.id)
+    if note is None or note.status != "DOWNLOADED":
+        log(db, task.id, "INFO", f"笔记 {staged.note.id} 状态已变更（{note.status if note else 'None'}），跳过 OCR 落库")
+        return False
+
+    ocr_texts: list[str] = []
+    image_rows: list[tuple] = []
+    data_root = settings.data_dir.resolve()
+    for index, (image, result) in enumerate(zip(staged.images, results), 1):
+        try:
+            storage_key = str(image.resolve().relative_to(data_root))
+        except ValueError:
+            storage_key = str(image)
+        image_row = NoteImage(
+            note_id=note.id,
+            storage_key=storage_key,
+            original_url="",
+            ocr_text=result["text"],
+            ocr_status=result["status"],
+            ocr_error=result["error"],
+        )
+        db.add(image_row)
+        image_rows.append((image, image_row))
+        if result["text"]:
+            ocr_texts.append(f"[IMAGE {index}]\n{result['text']}")
+
+    note.status = "OCR_DONE" if settings.ocr_enabled else "DOWNLOADED"
+    task.ocr_notes += 1
+    staged.image_rows = image_rows
+    staged.combined_text = f"标题：{note.title}\n正文：{note.content}\n" + "\n".join(ocr_texts)
+    db.commit()
+    return True
+
+
+def extract_note_activities(staged: StagedNote, settings) -> list[dict]:
+    """纯网络提取（MiniMax），无 DB，供线程池。"""
+    if settings.minimax_api_key:
+        client = MiniMaxClient(settings)
+        try:
+            return extract_activities(
+                staged.combined_text,
+                staged.reference_now,
+                lambda text: client.extract_many(text, staged.started_at),
+            )
+        except Exception:
+            pass  # 降级规则提取
+    return extract_activities(staged.combined_text, staged.reference_now, None)
+
+
+def process_batch_parallel(db, task: CrawlTask, staged_list: list[StagedNote], settings) -> None:
+    """并行处理一批 StagedNote：OCR（进程池）+ LLM 提取（线程池）。
+
+    原则：并行段只跑纯函数，DB 读写全部留在调用方线程串行执行。
+    Session 既不能跨进程 pickle，也不能多线程并发 commit。
+    """
+    from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+
+    if not staged_list:
+        return
+
+    # OCR 阶段：workers>1 走进程池，workers==1 进程内直调
+    ocr_workers = settings.ocr_parallel_workers
+    if ocr_workers > 1:
+        with ProcessPoolExecutor(max_workers=ocr_workers) as pool:
+            futures = [
+                pool.submit(ocr_note_images, staged.images, settings, 1)
+                for staged in staged_list
+            ]
+            ocr_results_list = [f.result() for f in futures]
+    else:
+        ocr_results_list = [ocr_note_images(staged.images, settings, 1) for staged in staged_list]
+
+    # 主线程串行落库（幂等守卫在 apply_ocr_results 内）
+    for staged, results in zip(staged_list, ocr_results_list):
+        apply_ocr_results(db, task, staged, results, settings)
+
+    # LLM 提取阶段：workers>1 走线程池，网络 IO 并行
+    llm_workers = settings.llm_parallel_workers
+    if llm_workers > 1:
+        with ThreadPoolExecutor(max_workers=llm_workers) as pool:
+            futures = [
+                pool.submit(extract_note_activities, staged, settings)
+                for staged in staged_list
+            ]
+            extracted_list = [f.result() for f in futures]
+    else:
+        extracted_list = [extract_note_activities(staged, settings) for staged in staged_list]
+
+    # 主线程串行写 DB（extract_and_save 含 commit）
+    for staged, extracted in zip(staged_list, extracted_list):
+        extract_and_save(db, task, task.run_token, staged, extracted, settings)
