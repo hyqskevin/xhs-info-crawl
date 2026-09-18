@@ -45,6 +45,7 @@ from app.services.browser_launcher import open_xhs_login  # noqa: F401  (re-expo
 from app.tasks.crawl.accounts import (  # noqa: F401
     _make_chrome_pool_for_task,
     _resolve_cdp_endpoint_for_account,
+    account_profile_alias,
     load_xhs_accounts,
     open_account_login,
     wait_for_login,
@@ -422,7 +423,18 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
         return
     accounts = load_xhs_accounts(db)
     if not accounts:
-        accounts = [SimpleNamespace(name="默认", session_name="xhs-crawler", id=None)]
+        # 2026-09-12（spec account-profile-binding §4）：废除「无账号回退默认 session
+        # xhs-crawler」——默认 Browser Bridge profile 是用户日常 Chrome（未登录小红书），
+        # 抓取落上去只产出无效结果
+        message = "没有已启用的小红书账号，请先在「配置中心-小红书账号配置」新增并启用账号"
+        task.status = "FAILED"
+        task.error_message = message
+        task.current_stage = None
+        task.finished_at = now_cn()
+        db.commit()
+        log(db, task.id, "ERROR", message)
+        db.close()
+        return
     # 为每个有 cdp_port 的账号启动独立 Chrome 实例（ChromePool）
     # 缺 cdp_port 的账号回退默认 Chrome Browser Bridge（向后兼容）
     chrome_pool = None
@@ -434,7 +446,7 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
             chrome_pool = None  # 退化为默认 CDP（向原 Chrome Browser Bridge）
     account_index = 0
     # 默认 session（无账号配置）不传 profile_alias 以保持向后兼容
-    default_profile_alias = accounts[0].session_name if accounts[0].id is not None else None
+    default_profile_alias = account_profile_alias(accounts[0])
     adapter = OpenCLIAdapter(
         settings,
         session=accounts[0].session_name,
@@ -465,9 +477,20 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
         def _run_throttled_search(query: str, recent: str):
             return throttled_search(db, settings, task, adapter, query, recent, run_token, rate_limiter)
 
-        results, discovery_failures = _collect_crawl_results(
-            db, settings, task, adapter, _run_throttled_search, run_token,
-        )
+        # 断点续跑：resume_state 有效且搜索已完成 → 跳过搜索阶段（spec: 2026-09-12-crawl-resume-checkpoint §2.2）
+        resume = task.resume_state if isinstance(task.resume_state, dict) else None
+        if resume and resume.get("version") == 1 and resume.get("search_completed"):
+            results = [(r[0], r[1]) for r in (resume.get("search_results") or [])]
+            discovery_failures = 0
+            log(
+                db, task.id, "INFO",
+                f"断点续跑：跳过搜索阶段，恢复 {len(results)} 篇结果"
+                f"（已完成发现 {len(resume.get('bloggers') or [])} 个博主 / {len(resume.get('keywords') or [])} 个关键词）",
+            )
+        else:
+            results, discovery_failures = _collect_crawl_results(
+                db, settings, task, adapter, _run_throttled_search, run_token,
+            )
 
         results = deduplicate_results(results)
         task.total_notes = len(results)
@@ -495,7 +518,7 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
                 session=accounts[account_index].session_name,
                 cdp_endpoint=_resolve_cdp_endpoint_for_account(accounts[account_index], chrome_pool),
                 # 默认 session（id=None）不注入 profile_alias，保持向后兼容
-                profile_alias=accounts[account_index].session_name if accounts[account_index].id is not None else None,
+                profile_alias=account_profile_alias(accounts[account_index]),
             )
             if hasattr(new_adapter, "bind_task"):
                 new_adapter.bind_task(
@@ -643,7 +666,7 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
                             settings,
                             session=accounts[account_index].session_name,
                             cdp_endpoint=_resolve_cdp_endpoint_for_account(accounts[account_index], chrome_pool),
-                            profile_alias=accounts[account_index].session_name,
+                            profile_alias=account_profile_alias(accounts[account_index]),
                         )
                         if hasattr(adapter, "bind_task"):
                             adapter.bind_task(
@@ -701,7 +724,7 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
                         session=account.session_name,
                         cdp_endpoint=_resolve_cdp_endpoint_for_account(account, chrome_pool),
                         # 默认 session（id=None 的 SimpleNamespace）不注入 profile_alias，保持向后兼容
-                        profile_alias=account.session_name if account.id is not None else None,
+                        profile_alias=account_profile_alias(account),
                     )
 
                 def _failover_bind_task(new_adapter):
@@ -801,6 +824,9 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
             if getattr(staged, "note", None) is None:
                 # 下载失败占位（on_failure 追加的 SimpleNamespace），不进 OCR
                 continue
+            if not getattr(staged, "needs_ocr", True):
+                # 断点续跑恢复的 OCR_DONE 笔记：combined_text 已重建，不重复 OCR
+                continue
             try:
                 set_progress(db, task, run_token, "OCR", staged.note.title)
                 assert_execution_active(db, task.id, run_token)
@@ -868,6 +894,7 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
         task.current_stage = None
         task.current_note = None
         task.finished_at = now_cn()
+        task.resume_state = None  # 任务完结，断点失效
         db.commit()
         record_schedule_success(db, task)
         log(db, task.id, "INFO", "completed")
@@ -888,15 +915,19 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
         record_schedule_failure(db, task)
         log(db, task.id, "ERROR", str(exc))
         # 未登录（whoami 超时归类）、安全验证与连续失败熔断都需要用户在浏览器里
-        # 检查并完成扫码/验证，统一自动打开登录页；打开失败不影响 PAUSED 状态。
-        # 注意：open_xhs_login 必须在 _safe_cleanup_task_resources 之前调用——
-        # 否则 close_session 之后用已关闭 session 打开登录页会失败。
+        # 检查并完成扫码/验证，自动打开登录页（走当前账号 adapter 的绑定 profile）；
+        # 2026-09-12（spec account-profile-binding §4）：严禁 open_xhs_login（系统默认
+        # Chrome 与账号实例无关，用户登录了也影响不到任务账号）
+        # 注意：必须在 _safe_cleanup_task_resources 之前调用——否则 close_session
+        # 之后用已关闭 session 打开登录页会失败。
         page_kind = "验证页面" if isinstance(exc, VerificationRequired) else "登录页面，请完成扫码后点击「继续抓取」"
         try:
-            open_xhs_login(settings)
-            log(db, task.id, "INFO", f"已自动打开 Chrome 小红书{page_kind}")
+            if open_account_login(adapter, settings, log_sink=lambda m: log(db, task.id, "WARNING", m)):
+                log(db, task.id, "INFO", f"已自动打开账号 {adapter.session} 的小红书{page_kind}")
+            else:
+                log(db, task.id, "WARNING", f"自动打开账号 {adapter.session} 登录页失败，请从仪表盘手动打开")
         except Exception as launch_exc:
-            log(db, task.id, "WARNING", f"自动打开 Chrome 失败：{launch_exc}")
+            log(db, task.id, "WARNING", f"自动打开登录页失败：{launch_exc}")
     except Exception as exc:
         db.rollback()
         task = db.get(CrawlTask, task_id)
