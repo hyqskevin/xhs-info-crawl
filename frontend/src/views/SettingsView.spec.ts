@@ -321,7 +321,7 @@ describe('SettingsView', () => {
     expect(text).toContain('备用账号')
     expect(text).toContain('main')
     expect(text).toContain('backup')
-    expect(text).toContain('检测登录')
+    expect(text).toContain('检测环境')
     expect(text).toContain('新增账号')
   })
 
@@ -367,22 +367,20 @@ describe('SettingsView', () => {
     expect(success).toHaveBeenCalledWith('保存成功')
   })
 
-  it('checks login status when clicking 检测登录 button', async () => {
-    const success = vi.spyOn(ElMessage, 'success')
+  it('no longer renders the standalone 检测登录 button (auto-check after 扫码登录)', async () => {
     mockRoute.query = { tab: 'xhs-accounts' }
     const wrapper = mount(SettingsView, { attachTo: document.body, global: { plugins: [ElementPlus] } })
     await flushPromises()
 
-    const checkButton = wrapper.findAll('button').find((b) => b.text().includes('检测登录'))!
-    await checkButton.trigger('click')
-    await flushPromises()
-
-    expect(mocks.checkXhsAccountLogin).toHaveBeenCalled()
+    // 「检测登录」按钮已删除：登录检测由扫码登录/点端口后的自动轮询承担（画布块3.1）
+    const checkButton = wrapper.findAll('button').find((b) => b.text().includes('检测登录'))
+    expect(checkButton, '「检测登录」按钮应已移除').toBeUndefined()
+    expect(mocks.checkXhsAccountLogin).not.toHaveBeenCalled()
   })
 
   it('checks chrome/extension environment when clicking 检测环境 button', async () => {
     mocks.xhsAccountExtensionStatus = vi.fn().mockResolvedValue({
-      data: { data: { chrome_running: true, extension_installed: true, cdp_port: 9223, session_name: 'main' } },
+      data: { data: { chrome_running: true, extension_installed: true, profile_alias: 'main', profile_connected: true, cdp_port: 9223, session_name: 'main' } },
     })
     const success = vi.spyOn(ElMessage, 'success')
     mockRoute.query = { tab: 'xhs-accounts' }
@@ -397,6 +395,7 @@ describe('SettingsView', () => {
     expect(mocks.xhsAccountExtensionStatus).toHaveBeenCalledWith(1)
     expect(success).toHaveBeenCalledWith(expect.stringContaining('Chrome 运行中'))
     expect(success).toHaveBeenCalledWith(expect.stringContaining('扩展已加载'))
+    expect(success).toHaveBeenCalledWith(expect.stringContaining('opencli 插件已连接'))
   })
 
   it('renders profile column with bound profile and 未绑定 placeholder', async () => {
