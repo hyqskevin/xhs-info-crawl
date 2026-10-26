@@ -164,46 +164,118 @@ def build_report_zip(report_name: str, week: str, cities: list[str], entries: li
 
 
 class _CoverImageUnusable(Exception):
-    """封面图无法为 xlsx 嵌入归一化(Pillow 不可用 / 解码失败 / 文件失踪)。
+    """封面图无法为 xlsx 嵌入归一化（Pillow 不可用 / 解码失败 / 未知编码）。
 
     调用方应降级为单元格写"—" + WARNING 日志, **不得**把原字节喂给 openpyxl——
-    否则 .webp 等不常见扩展名可能在打包版精简 runtime 触发
-    `mimetypes.types_map[True][ext]` KeyError, 让 /download?format=xlsx 直接 500
-    (2026-08-22 周报 id=8 现场根因)。
+    WebP 等白名单外编码会被 openpyxl `Image._data()` 无差别重编码为 PNG，
+    导致 xlsx 体积 6-8x 膨胀 + 生成 12-17s（2026-10-24 report 20 现场）；
+    同时在打包版精简 runtime 下 media 扩展名还可能撞 `mimetypes.types_map`
+    KeyError（2026-08-22 周报 id=8 现场）。
     """
+
+
+# openpyxl `Image._data()` 白名单：这三者的字节会原样透传，不再内部 →PNG 重编码。
+# 分派信号来自 magic bytes（不看文件名，小红书 CDN 常把 WebP 存成 .jpg）。
+_PASSTHROUGH_ENCODINGS: frozenset[str] = frozenset({"jpeg", "png", "gif"})
+
+
+def _sniff_image_format(buf: bytes) -> str | None:
+    """按前 12 字节判断真实编码（不看文件名扩展）。
+
+    openpyxl 用 PIL 从字节流探测格式；只看扩展会误判 WebP-in-.jpg → 直通
+    → openpyxl 内部 `→PNG` 重编码 → 体积爆炸。
+    """
+    if buf[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if buf[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if buf[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if buf[:4] == b"RIFF" and buf[8:12] == b"WEBP":
+        return "webp"
+    if buf[:2] == b"BM":
+        return "bmp"
+    return None
 
 
 def _maybe_resize_cover_image(local_path: Path, max_bytes: int = 2 * 1024 * 1024) -> bytes:
-    """读图 → 缩放 → **统一归一化为 PNG bytes**, 保证 openpyxl 嵌入时扩展名为 .png。
+    """按 magic bytes 分派封面图归一化，避免 openpyxl 内部 `→PNG` 重编码。
 
-    失败 (Pillow 缺失 / 解码失败 / 文件失踪) → 抛 `_CoverImageUnusable`,
-    让调用方走"—" + WARNING 兜底, 不再像旧实现那样把原字节(含 .webp)直接给 openpyxl。
+    关联 spec: docs/superpowers/specs/2026-10-24-weekly-report-xlsx-passthrough-design.md
 
-    关联 spec: docs/superpowers/specs/2026-08-22-weekly-report-xlsx-webp-design.md
+    分派规则：
+    - 分支 A（直通）：sniffed ∈ {jpeg, png, gif} 且 ≤2MB → 原字节返回。openpyxl
+      拿到后 PIL 探测的 format 也在它内部白名单，走 raw 路径不重编码。
+    - 分支 B（归一化 / 缩放）：其他（webp / bmp / 未知 / 无 magic 命中 / 白名单超大）：
+      - 仅当 `len(raw) > max_bytes` 且 longest > 1024 时 LANCZOS 缩放到最长边 ≤1024
+        （小尺寸大 pixel 的 WebP 走这条会白花时间，profile 显示 LANCZOS 是主要开销）
+      - `has_alpha and sniffed == "png"` → 保存 PNG（保留透明）
+      - 其他 → **保存 JPEG quality=85**（WebP/BMP/未知一律转 JPEG，不是 PNG，
+        避免 openpyxl 内部 `→PNG` 造成 6-8x 膨胀）
+    - PIL 缺失 / 解码失败：
+      - 白名单编码（超大件）降级透传 raw（体积偏大但格式合法）+ WARNING
+      - 非白名单编码 → 抛 `_CoverImageUnusable`，caller 写"—"
+        （严禁透传 raw WebP bytes，否则 openpyxl 撞内部 `→PNG` + 打包版 mimetypes KeyError）
+
+    历史根因：
+    - 2026-08-22 修复过度泛化：所有格式一律 PNG 重编码，照片类内容膨胀 6-8x，
+      report 20 5.8MB → 41.2MB，编码 12.5s，前端 15s timeout 挂。
+    - 2026-10-24 初版本 spec 按 `local_path.suffix` 分派：磁盘 `.jpg` 实装 WebP bytes
+      （CDN 按 `Accept: image/webp` 返回，落盘保留原 URL 名），直通后 openpyxl 从
+      字节探测到 webp → 走它内部 `→PNG` 分支 → 膨胀未解决。信号必须来自 magic bytes。
     """
     raw = local_path.read_bytes()
+    sniffed = _sniff_image_format(raw)
+    is_passthrough_encoding = sniffed in _PASSTHROUGH_ENCODINGS
+
+    if is_passthrough_encoding and len(raw) <= max_bytes:
+        return raw
+
     try:
-        from io import BytesIO as _BIO
-        from PIL import Image as PILImage  # type: ignore[import-not-found]
+        from PIL import Image  # type: ignore[import-not-found]
     except ImportError as exc:
+        if is_passthrough_encoding:
+            logger.warning(
+                "Pillow 未安装，封面图 %s 跳过缩放直通 raw bytes (%d KB)",
+                local_path, len(raw) // 1024,
+            )
+            return raw
         logger.warning("Pillow 未安装, 封面图 %s 降级写「—」: %s", local_path, exc)
         raise _CoverImageUnusable("Pillow not installed") from exc
 
     try:
-        with PILImage.open(_BIO(raw)) as img:
-            img = img.convert("RGB")
+        with Image.open(BytesIO(raw)) as img:
+            has_alpha = img.mode in ("RGBA", "LA") or (
+                img.mode == "P" and "transparency" in img.info
+            )
+            # 保留 alpha 的 PNG → PNG；其他（含 RGBA WebP/BMP）→ RGB → JPEG（丢 alpha 换体积）。
+            # 直接对 RGBA save("JPEG") 会被 PIL 拒 "cannot write mode RGBA as JPEG"。
+            preserve_alpha = has_alpha and sniffed == "png"
+            working = img.convert("RGBA" if preserve_alpha else "RGB")
+            # 只有 >2MB 才 LANCZOS 缩放；小尺寸大 pixel 的 WebP（≤2MB）
+            # 直接 re-encode 到 JPEG 已足够小，跳过缩放省 40%+ 时间。
             if len(raw) > max_bytes:
-                longest = max(img.size)
+                longest = max(working.size)
                 if longest > 1024:
                     scale = 1024 / longest
-                    new_size = (max(1, int(img.size[0] * scale)), max(1, int(img.size[1] * scale)))
-                    img = img.resize(new_size, PILImage.LANCZOS)
-            out = _BIO()
-            # 统一编码 PNG(无损,体积可控,openpyxl 100% 识别)。
-            # 即使源是 JPEG / WEBP / 其他,都吃进 RGB 再吐 PNG,不再保留原扩展名。
-            img.save(out, format="PNG")
+                    new_size = (
+                        max(1, int(working.size[0] * scale)),
+                        max(1, int(working.size[1] * scale)),
+                    )
+                    working = working.resize(new_size, Image.LANCZOS)
+            out = BytesIO()
+            if preserve_alpha:
+                working.save(out, format="PNG")
+            else:
+                working.save(out, format="JPEG", quality=85)
             return out.getvalue()
     except Exception as exc:
+        if is_passthrough_encoding:
+            logger.warning(
+                "封面图缩放失败 %s: %s — 直通 raw bytes",
+                local_path, exc,
+            )
+            return raw
         logger.warning("封面图归一化失败 %s: %s — 该列降级写「—」", local_path, exc)
         raise _CoverImageUnusable(str(exc)) from exc
 
