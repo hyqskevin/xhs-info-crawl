@@ -823,6 +823,32 @@
 
 ## 已完成
 
+- [x] 2026-10-24 周报 xlsx 生成慢：所有封面图无差别归一化为 PNG 导致 6-8x 膨胀 + 12-17s 编码，撞前端 15s timeout（用户 2026-10-24 反馈"周报下载失败"）
+  - 现象：report 20 xlsx 下载失败，前端 axios 15s timeout；本地直调 `generate_note_xlsx_with_cover` 得 41.2MB / 12.5s（历史 report 18 = 50MB / 16.9s）。dev venv 之前"侥幸过"是因 report 17 有 8/18 缺图走 "—" 兜底跳过编码，只 4.2s
+  - 根因链：
+    1. 2026-08-22 为修 openpyxl `KeyError: '.webp'` 加的 `_maybe_resize_cover_image` **过度泛化**，把**所有**扩展名一律 PIL decode → `convert("RGB")` → `save(format="PNG")`；照片类内容 JPEG/WebP DCT 有损 → PNG deflate 无损，膨胀 6-8x，编码 12-17s / 30 张
+    2. 初版修复方案按 `local_path.suffix` 分派 `.jpg/.jpeg/.png/.gif/.bmp` ≤2MB 直通 → TDD 全绿但 e2e 完全没变化。**二次根因**：磁盘 `.jpg` 文件实际装 WebP bytes（小红书 CDN 按 `Accept: image/webp` 返回，opencli 落盘保留 `.jpg` 名）。openpyxl `Image.format` 由 PIL 从字节流探测，不看文件名，仍走它内部 `→PNG` 分支
+  - 实现（`backend/app/services/report.py`）：
+    - 新增 `_sniff_image_format(buf)`：读前 12 字节判 JPEG/PNG/GIF/WebP/BMP magic，返回 `str | None`（不看文件名）
+    - `_PASSTHROUGH_ENCODINGS = {"jpeg","png","gif"}`（openpyxl `Image._data()` 白名单）
+    - 分支 A：sniffed ∈ 白名单 且 ≤2MB → 直通 raw bytes，不 import PIL
+    - 分支 B：其他 → PIL decode → `preserve_alpha = has_alpha and sniffed == "png"`（RGBA WebP flatten 到 RGB 避免 `cannot write mode RGBA as JPEG`）→ **只有 >2MB 且 longest>1024** 才 LANCZOS 缩放 → 保存 PNG（保留 alpha PNG）或 JPEG q85（WebP/BMP/未知/其他超大）
+    - PIL 缺失 / 解码失败：白名单编码降级透传 raw + WARNING；非白名单抛 `_CoverImageUnusable`，caller 写 "—" + WARNING（严禁透传 raw WebP bytes，防 openpyxl 内部 `→PNG` + 打包版 mimetypes KeyError 双坑）
+  - 关键设计选择：**WebP → JPEG**（不是 WebP → PNG）。openpyxl 拿到 JPEG 直接命中 `{gif,jpeg,png}` 白名单走原样透传，避免"我这边解一次 → openpyxl 内部再解一次 → PNG"的重复开销；同时 JPEG 体积小一个数量级
+  - 端到端 profile（本次现场数据）：
+    - report 17: **3.68s** / 4.25MB（历史 4.2s / 14.8MB，膨胀被拆掉）
+    - report 18: **9.39s** / 8.24MB / 34张全嵌入（历史 16.9s / 50MB，之前有 1 张 RGBA WebP 回落）
+    - report 20: **5.29s** / 7.02MB / 29张全嵌入（历史 12.5s / 41.2MB，之前有 1 张 RGBA WebP 回落）
+    - 全部远低于 15s axios timeout
+  - TDD：
+    - 新测试 `backend/tests/test_report_xlsx_passthrough.py` 12 用例（5 sniff + 6 分派 + 1 xlsx e2e），含核心回归 `test_webp_bytes_in_jpg_filename_normalizes_to_jpeg`、`test_rgba_webp_flattened_to_jpeg`、`test_webp_small_but_large_dims_skips_lanczos_resize`
+    - 修订 08-22 测试 `backend/tests/test_report_xlsx_webp.py`：`test_xlsx_cover_normalizes_webp_to_png_inside_xlsx` → `test_xlsx_cover_normalizes_webp_to_jpeg_inside_xlsx`，xlsx zip media 扩展名断言 `.png` → `.jpeg/.jpg`（`.webp` 仍禁止）
+    - 存量 `test_report_zip_and_xlsx.py` / `test_reports.py` / `test_project_internal_writes.py` 全绿
+    - 全量：**54 passed in 84s**（12 passthrough + 4 webp + 32 zip/reports/internal_writes 回归）
+  - spec：[2026-10-24-weekly-report-xlsx-passthrough-design.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-10-24-weekly-report-xlsx-passthrough-design.md)
+  - **无需重启 worker**（改动全在 API 层 `app/services/report.py`，uvicorn --reload 自动生效）
+  - 用户显式指令"找耗时长的原因，而不是修复掩盖问题"：本次遵循，通过分段计时 + 磁盘 magic bytes 采样定位到"扩展名 ≠ 真实编码"这个二次根因，未选择延长 timeout / 加重试的 workaround
+
 - [x] 2026-09-14 修复重复打开 tab（canvas《抓取任务》"打开 profile 后会打开两次 tab"）
   - 现象：抓取每篇笔记时 Chrome 显示两个 tab 加载相同页面
   - 根因：`note()` 显式调 `browser open + wait + scroll` → xiaohongshu note 命令（Browser:yes）内部又开 tab 加载同一 URL；同一时窗两 tab 并存
