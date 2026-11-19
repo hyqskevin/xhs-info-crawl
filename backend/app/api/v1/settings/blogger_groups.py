@@ -35,8 +35,8 @@ class BloggerGroupIn(BaseModel):
     description: str | None = None
     blogger_ids: list[int] = Field(default_factory=list)
     enabled: bool = True
-    min_likes: int = Field(default=0, ge=0)
-    min_favorites: int = Field(default=0, ge=0)
+    min_likes: int = Field(default=0, ge=0, le=5)
+    min_favorites: int = Field(default=0, ge=0, le=5)
 
 
 class BloggerGroupMembersIn(BaseModel):
@@ -45,8 +45,8 @@ class BloggerGroupMembersIn(BaseModel):
 
 class BloggerGroupUpdateIn(BaseModel):
     description: str | None = None
-    min_likes: int | None = Field(default=None, ge=0)
-    min_favorites: int | None = Field(default=None, ge=0)
+    min_likes: int | None = Field(default=None, ge=0, le=5)
+    min_favorites: int | None = Field(default=None, ge=0, le=5)
     enabled: bool | None = None
 
 

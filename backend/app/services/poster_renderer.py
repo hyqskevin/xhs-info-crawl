@@ -259,8 +259,10 @@ def _opencli_render(html: str, path: str) -> None:
         time.sleep(0.5)
 
         url = f"http://127.0.0.1:{port}/index.html"
+        from app.services.opencli_version import browser_args
+
         open_proc = subprocess.run(
-            ["opencli", "browser", "default", "open", url],
+            browser_args("opencli", "default", "open", url),
             capture_output=True,
             text=True,
             timeout=180,
@@ -270,8 +272,10 @@ def _opencli_render(html: str, path: str) -> None:
 
         time.sleep(0.5)
         screenshot_proc = subprocess.run(
-            ["opencli", "browser", "default", "screenshot", path,
-             "--width", str(VIEWPORT[0]), "--height", str(VIEWPORT[1])],
+            browser_args(
+                "opencli", "default", "screenshot", path,
+                "--width", str(VIEWPORT[0]), "--height", str(VIEWPORT[1]),
+            ),
             capture_output=True,
             text=True,
             timeout=180,

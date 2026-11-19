@@ -21,7 +21,21 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     settings.ensure_runtime_directories()
     init_database()
     mount_static_frontend_if_exists(app, settings.frontend_dist_path)
-    yield
+
+    # 2026-11-12：启动孤儿任务 watchdog（后台守护线程）。
+    # 挂在 API 进程而不是 celery beat —— worker 挂掉时 beat 投递的任务同样没人执行，
+    # 看门狗必须活在另一个进程里才能在「worker 重启留下孤儿 RUNNING」时自愈。
+    from app.services.orphan_watchdog import OrphanWatchdog
+
+    watchdog = OrphanWatchdog(
+        timeout_seconds=settings.orphan_task_timeout_seconds,
+        scan_interval_seconds=settings.orphan_watchdog_scan_interval_seconds,
+    )
+    watchdog.start()
+    try:
+        yield
+    finally:
+        watchdog.stop(timeout=3.0)
 
 
 app = FastAPI(

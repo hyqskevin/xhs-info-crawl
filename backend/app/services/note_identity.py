@@ -6,6 +6,8 @@ _NOTE_PATTERNS = (
     re.compile(r"/(?:explore|search_result)/([^/?#]+)"),
     re.compile(r"/discovery/item/([^/?#]+)"),
     re.compile(r"/user/profile/[^/?#]+/([^/?#]+)"),
+    # 抖音视频（2026-11-05 抖音扩充）：/video/<aweme_id>
+    re.compile(r"/video/(\d+)"),
 )
 
 

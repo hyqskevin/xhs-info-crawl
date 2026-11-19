@@ -38,5 +38,8 @@ class XhsAccount(Base):
     login_status: Mapped[str] = mapped_column(String(16), default="unknown")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     priority: Mapped[int] = mapped_column(Integer, default=0)
+    # 2026-11-05 抖音扩充：账号所属平台（'xhs'|'douyin'），迁移 0032。
+    # 抖音账号复用本表：session/profile/cdp_port 语义不变，登录通道换 douyin 命令族。
+    platform: Mapped[str] = mapped_column(String(16), default="xhs", server_default="xhs")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)

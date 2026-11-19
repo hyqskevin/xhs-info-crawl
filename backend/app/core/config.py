@@ -174,6 +174,8 @@ class Settings(BaseSettings):
     # None = 不注入 --profile,沿用默认 Browser Bridge profile（向后兼容）。
     opencli_default_profile: str | None = Field(default=None, validation_alias="OPENCLI_DEFAULT_PROFILE")
     xhs_login_url: str = "https://www.xiaohongshu.com/explore"
+    # 抖音登录页（2026-11-06 抖音账号登录流程）：账号 Chrome 实例里打开让用户扫码
+    douyin_login_url: str = "https://www.douyin.com/"
     xhs_login_browser: str = "Google Chrome"
     search_interval_min: int = 10
     search_interval_max: int = 15
@@ -197,9 +199,24 @@ class Settings(BaseSettings):
     ocr_use_doc_unwarping: bool = False
     ocr_use_textline_orientation: bool = False
     # 笔记内图片并行 OCR 线程数（1-4，本地 PaddleOCR 模型，不占网络带宽）
-    ocr_parallel_workers: int = 2
+    # 2026-11-09：PaddleOCR 推理非线程安全（并发 predict 会挂起），
+    # PaddleOCREngine 内部已串行化 → 并行无吞吐收益，只会加剧 GIL 争抢 → 默认降为 1。
+    ocr_parallel_workers: int = 1
+    # 单张图 OCR 硬超时（秒）。PaddleOCR 挂起时无异常可捕获 → 必须靠超时兜底。
+    ocr_image_timeout_seconds: int = 120
     # MiniMax API 并发调用数（1-4，默认 1 向后兼容，小范围并行避免 529 限流）
     minimax_concurrency: int = 1
+    # LLM 提取并行线程数（process_batch_parallel 用，1-8）。
+    # 2026-11-10 修复：此前 Settings 无此字段，但 notes.py:723 读取它 +
+    # .env 配了 LLM_PARALLEL_WORKERS=4（被 extra="ignore" 静默丢弃）→
+    # /tasks/{id}/ocr-now 端点走到 LLM 阶段必 AttributeError 500。
+    llm_parallel_workers: int = 4
+    # ─── 流式 OCR（2026-11-10 新增）─────────────────────────────────
+    # 旧行为：阶段 1 下载全部 → 阶段 1.5 集中 OCR（串行等待，浏览器空闲）。
+    # 新行为：下载循环内每累积 N 篇（ocr_stream_batch_size）就把这批
+    # 「已下载未 OCR」的笔记流式 OCR 掉，与下一批下载时间重叠，缩短总时长。
+    # 0 = 关闭流式（回退集中 OCR）。PaddleOCR 引擎内部有锁保证串行安全。
+    ocr_stream_batch_size: int = 5
     # 前端构建产物目录(打包版用,开发模式不存在则跳过挂载)
     frontend_dist_path: Path = Field(
         Path("./frontend/dist"),
@@ -210,12 +227,75 @@ class Settings(BaseSettings):
     xhs_detail_scroll_max_rounds: int = 8
     xhs_scroll_pixels: int = 800
     xhs_scroll_stagnant_rounds: int = 2
+    # ─── 滚动随机化（2026-11-10 新增，模拟人操作）────────────────────
+    # 每轮下拉的间隔与高度都在 [min, max] 内随机取值，避免固定节奏被风控识别。
+    # 旧行为是固定 `--amount 800` + `wait time 1`，纯机械节奏。
+    xhs_scroll_delay_min_seconds: float = 0.6
+    xhs_scroll_delay_max_seconds: float = 2.5
+    xhs_scroll_pixels_min: int = 400
+    xhs_scroll_pixels_max: int = 1200
     pipeline_stage_max_retries: int = 2
     pipeline_stage_retry_delay_seconds: float = 2
+    # ─── 孤儿任务 watchdog（2026-11-12 新增）──────────────────────────
+    # 背景：celery worker 重启/崩溃后，crawl_tasks 里残留 status='RUNNING' 的
+    # 孤儿任务，既不能重启（restart API 只接受 FAILED/STOPPED/STOP_REQUESTED/PAUSED）
+    # 也不能恢复（watchdog 只管 STOP_REQUESTED/PAUSED），永久占着 schedule 活跃槽位。
+    # 判定依据：执行期心跳（crawl_task_heartbeats）超时。
+    # 心跳间隔 30s；孤儿阈值 600s（心跳连续 20 个周期没更新才判定）。
+    # 阈值必须 > 单次最长阻塞调用耗时（OCR 120s / MiniMax 180s / opencli 180s）
+    # 否则会把正在跑的任务误判成孤儿。
+    orphan_heartbeat_interval_seconds: float = 30.0
+    orphan_task_timeout_seconds: float = 600.0
+    # watchdog 自身扫描周期（秒）
+    orphan_watchdog_scan_interval_seconds: float = 60.0
+    # ─── 下载阶段频次控制（2026-11-09 新增）─────────────────────────
+    # 背景：原先只有「搜索阶段」做了频次控制（search_interval_min/max），
+    # 下载阶段（每篇 note 详情 + 每篇图片）**完全没有节流** → 连续高频打小红书
+    # → 账号被降权（API 返回 code=-104「您当前登录的账号没有权限访问」）。
+    # 下面两项给下载阶段加最小间隔 + 每账号连续请求上限。
+    note_detail_interval_seconds: float = 2.0
+    note_detail_interval_jitter_seconds: float = 1.5
+    # 单账号连续下载多少篇后强制冷却（0 = 不限制）
+    # 2026-11-10：由 0（关闭）改为 12 —— 原先冷却机制代码写好但默认关闭，
+    # 一轮里单账号连打几十篇不停歇，正是 -104「账号被限权」的成因。
+    # 12 篇 × 60s 冷却：足够让小红书侧的风控窗口过去，又不至于拖垮总时长。
+    account_cooldown_after_notes: int = 12
+    account_cooldown_seconds: float = 60.0
+    # ─── 自适应退避（2026-11-10 新增）────────────────────────────────
+    # 背景：原先间隔是「固定区间随机」，不看风控信号 —— 账号刚被 461 拦，
+    # 下一次请求照常发 → 继续撞风控。退避倍率按**账号**维度维护：
+    # 收到风控信号 → 该账号间隔 ×factor（≤max_factor）；连续成功 recover_after
+    # 次 → 倍率回落。换账号时重置（登出=新 cookie=新风险状态）。
+    rate_limit_backoff_factor: float = 1.5
+    rate_limit_backoff_max_factor: float = 8.0
+    rate_limit_backoff_recover_after: int = 3
+    # ─── 图片下载节流（2026-11-10 新增）──────────────────────────────
+    # 背景：原先只有「笔记详情」有节流，一篇 20 图的笔记会把 20 个图片请求
+    # 在同一瞬间打出去（篇数 × (1 + 图片数)）。这里给图片请求单独加间隔。
+    note_image_interval_seconds: float = 0.8
+    note_image_interval_jitter_seconds: float = 0.4
     activity_future_window_days: int = 60
     # 多账号轮询：每个账号连续抓 N 篇后主动切换到下一个账号（避免触发频率限制）
     # 仅当配置了 ≥2 个已启用账号时生效；=1 时不切换
     account_rotation_notes: int = 25
+    # ─── API-first 采集通道（2026-11-05 改造） ───
+    # True = 搜索/详情/博主笔记优先走 xhshow 签名 API（edith.xiaohongshu.com），
+    #        失败自动回退 OpenCLI DOM 通道；False = 纯 OpenCLI（旧行为）。
+    api_first_enabled: bool = Field(True, validation_alias="API_FIRST_ENABLED")
+    # 双通道并行抓取（2026-11-06）：True = API 与 DOM 通道同时发起，
+    # 先返回者先用、另一路后台跑完把新增结果合并进来（补漏）；
+    # False = 串行（API 失败才回退 DOM，等于旧行为）。
+    # 注：只有 DOM 通道启 opencli 子进程，API 通道是纯 httpx，
+    # 不存在两个 opencli 并发抢 npm symlink 的竞态（实测会 EEXIST 失败）。
+    parallel_channels_enabled: bool = Field(True, validation_alias="PARALLEL_CHANNELS_ENABLED")
+    # 图片下载通道："adapter" = 跟随当前适配器（API 优先，回退 opencli）；"opencli" = 强制 opencli
+    image_download_channel: str = Field("adapter", validation_alias="IMAGE_DOWNLOAD_CHANNEL")
+    # ─── 抖音采集（2026-11-05 扩充） ───
+    # opencli 浏览器命令超时（秒）：抖音页 JS 渲染慢，默认 30s 会报
+    # "did not render result cards"，抖音通道统一提到 120s
+    douyin_browser_command_timeout: int = Field(120, validation_alias="DOUYIN_BROWSER_COMMAND_TIMEOUT")
+    # 抖音 user-videos 等接口需要 sec_uid（抖音用户主页 ID 尾段）
+    douyin_sec_uid: str = Field("", validation_alias="DOUYIN_SEC_UID")
     # 账号切换-自动登录：切换目标账号后等待扫码完成 的轮询间隔(秒)与总超时(秒)
     xhs_account_login_wait_interval: int = 5
     xhs_account_login_wait_timeout: int = 120

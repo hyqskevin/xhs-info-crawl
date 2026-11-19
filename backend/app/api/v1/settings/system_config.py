@@ -7,6 +7,7 @@
 - GET  /settings/system-config
 - PUT  /settings/system-config
 """
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,9 @@ from pydantic import BaseModel, Field
 
 from app.services.browser_launcher import BrowserLaunchError, open_xhs_login, open_xhs_login_via_opencli
 from app.services.opencli_adapter import OpenCLIAdapter
-from app.api.v1.settings._deps import Admin
+from app.api.v1.settings._deps import Admin, DB
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["settings"])
 
@@ -48,17 +51,22 @@ def opencli_test(_: Admin):
 
 
 @router.post("/settings/opencli/open-login")
-def open_login(_: Admin):
+def open_login(_: Admin, db: DB):
     """打开小红书登录页:优先走 opencli daemon 的 profile Chrome,无 profile fallback 到系统 Chrome。
 
     关联 spec: docs/superpowers/specs/2026-08-16-dashboard-open-login-button-design.md
+
+    2026-11-10：传入**启用账号绑定的 contextId**（DB 的 ``profile`` 字段），
+    让 opencli 精确打开对应账号的 Chrome 实例 —— 避免落到 opencli 默认 profile
+    （用户日常那个 Chrome），也避免"打开的是 A 账号、扫码的是 B 账号"。
     """
     # 关键:每次调用时从包级命名空间查找,兼容测试中
     # ``monkeypatch.setattr("app.api.v1.settings.open_xhs_login_via_opencli", ...)`` 的写法。
     from app.api.v1.settings import get_settings, open_xhs_login_via_opencli
     settings = get_settings()
+    preferred = _enabled_account_context_ids(db)
     try:
-        url, source = open_xhs_login_via_opencli(settings)
+        url, source = open_xhs_login_via_opencli(settings, preferred_context_ids=preferred)
         return {
             "code": 200,
             "message": "已打开 Chrome 小红书登录页" if source == "opencli" else "已通过系统 Chrome 打开小红书登录页(opencli daemon 无可用 profile)",
@@ -66,6 +74,27 @@ def open_login(_: Admin):
         }
     except BrowserLaunchError as exc:
         raise HTTPException(503, str(exc)) from exc
+
+
+def _enabled_account_context_ids(db) -> list[str]:
+    """启用账号绑定的 opencli contextId 列表（按 priority 升序）。
+
+    只取**非空**的 profile 字段 —— 空绑定的账号不应影响 profile 选择。
+    """
+    from sqlalchemy import select
+
+    from app.models.xhs_account import XhsAccount
+
+    try:
+        rows = db.scalars(
+            select(XhsAccount)
+            .where(XhsAccount.enabled.is_(True))
+            .order_by(XhsAccount.priority, XhsAccount.id)
+        ).all()
+    except Exception as exc:  # noqa: BLE001 - 读库失败不阻断打开登录页
+        logger.warning("读取启用账号 profile 失败：%s", exc)
+        return []
+    return [r.profile for r in rows if (r.profile or "").strip()]
 
 
 # ── 系统配置（.env 读写） ──
@@ -95,6 +124,11 @@ _ENV_KEY_MAP: dict[str, str] = {
     "consecutive_note_failure_limit": "CONSECUTIVE_NOTE_FAILURE_LIMIT",
     "activity_future_window_days": "ACTIVITY_FUTURE_WINDOW_DAYS",
     "account_rotation_notes": "ACCOUNT_ROTATION_NOTES",
+    "api_first_enabled": "API_FIRST_ENABLED",
+    "parallel_channels_enabled": "PARALLEL_CHANNELS_ENABLED",
+    "image_download_channel": "IMAGE_DOWNLOAD_CHANNEL",
+    "douyin_browser_command_timeout": "DOUYIN_BROWSER_COMMAND_TIMEOUT",
+    "douyin_sec_uid": "DOUYIN_SEC_UID",
     "chrome_bin": "CHROME_BIN",
     "chrome_user_data_dir": "CHROME_USER_DATA_DIR",
     "opencli_bin": "OPENCLI_BIN",
@@ -137,6 +171,11 @@ class SystemConfigIn(BaseModel):
     consecutive_note_failure_limit: int | None = None
     activity_future_window_days: int | None = None
     account_rotation_notes: int | None = None
+    api_first_enabled: bool | None = None
+    parallel_channels_enabled: bool | None = None
+    image_download_channel: str | None = None
+    douyin_browser_command_timeout: int | None = None
+    douyin_sec_uid: str | None = None
     chrome_bin: str | None = None
     chrome_user_data_dir: str | None = None
     opencli_bin: str | None = None

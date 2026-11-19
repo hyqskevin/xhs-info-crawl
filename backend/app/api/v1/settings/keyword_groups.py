@@ -57,16 +57,16 @@ class KeywordGroupIn(BaseModel):
     # 排除词：命中关键词的笔记若内容含任一排除词则被过滤
     excluded_words: list[str] = Field(default_factory=list)
     enabled: bool = True
-    min_likes: int = Field(default=0, ge=0)
-    min_favorites: int = Field(default=0, ge=0)
+    min_likes: int = Field(default=0, ge=0, le=5)
+    min_favorites: int = Field(default=0, ge=0, le=5)
 
 
 class KeywordGroupUpdateIn(BaseModel):
     name: str | None = None
     description: str | None = None
     enabled: bool | None = None
-    min_likes: int | None = Field(default=None, ge=0)
-    min_favorites: int | None = Field(default=None, ge=0)
+    min_likes: int | None = Field(default=None, ge=0, le=5)
+    min_favorites: int | None = Field(default=None, ge=0, le=5)
 
 
 class KeywordGroupWordsIn(BaseModel):

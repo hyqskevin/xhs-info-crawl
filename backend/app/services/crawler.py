@@ -14,6 +14,14 @@ class VerificationRequired(AuthenticationRequired):
     pass
 
 
+class BrowserProfileNotConnected(OpenCLIError):
+    """opencli Browser Bridge 的 profile/session 未连接到 Chrome 实例。
+
+    触发场景：profile 未绑定、Chrome 实例未启动、或 CDP 端口不可达。
+    调用方通常 catch 后重启 ChromePool 重试（见 test_paused_login_health_check）。
+    """
+
+
 class CrawlHalted(Exception):
     """连续笔记处理失败达到阈值，任务应 PAUSED 等待用户决策（扫码/验证/结束）。"""
     pass

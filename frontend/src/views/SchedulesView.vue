@@ -38,6 +38,7 @@ function resetForm() {
     name: '', day_of_week: 1, time: '09:00', city_code: '',
     keyword_group_ids: [], blogger_group_ids: [], recent_filter: null, enabled: true,
     consecutive_fail_limit: null, retry_interval_minutes: null,
+    min_likes: 0, min_favorites: 0,
   })
 }
 
@@ -75,6 +76,8 @@ function openEdit(row: any) {
     enabled: row.enabled,
     consecutive_fail_limit: row.consecutive_fail_limit ?? null,
     retry_interval_minutes: row.retry_interval_minutes ?? null,
+    min_likes: row.min_likes ?? 0,
+    min_favorites: row.min_favorites ?? 0,
   })
   dialog.value = true
 }
@@ -106,6 +109,8 @@ async function save() {
     enabled: form.enabled,
     consecutive_fail_limit: form.consecutive_fail_limit ?? null,
     retry_interval_minutes: form.retry_interval_minutes ?? null,
+    min_likes: form.min_likes ?? 0,
+    min_favorites: form.min_favorites ?? 0,
   }
   if (editingId.value) {
     await api.updateSchedule(editingId.value, payload)
@@ -204,6 +209,15 @@ onMounted(load)
         <ElTableColumn label="时间范围" width="110">
           <template #default="scope">{{ scope.row.recent_filter || '城市默认' }}</template>
         </ElTableColumn>
+        <ElTableColumn label="最低赞藏" width="130">
+          <template #default="scope">
+            <template v-if="scope.row.min_likes || scope.row.min_favorites">
+              <ElTag v-if="scope.row.min_likes" size="small" type="danger">赞 ≥ {{ scope.row.min_likes }}</ElTag>
+              <ElTag v-if="scope.row.min_favorites" size="small" type="warning" style="margin-left: 4px">藏 ≥ {{ scope.row.min_favorites }}</ElTag>
+            </template>
+            <span v-else>不限</span>
+          </template>
+        </ElTableColumn>
         <ElTableColumn label="状态" width="90">
           <template #default="scope">
             <ElTag :type="scope.row.enabled ? 'success' : 'info'">{{ scope.row.enabled ? '启用' : '停用' }}</ElTag>
@@ -301,6 +315,12 @@ onMounted(load)
           <ElSelect v-model="form.recent_filter" clearable placeholder="默认使用城市配置" style="width: 100%">
             <ElOption v-for="item in recentFilters" :key="item" :label="item" :value="item" />
           </ElSelect>
+        </ElFormItem>
+        <ElFormItem label="最低点赞数">
+          <ElInputNumber v-model="form.min_likes" :min="0" :max="5" :step="1" placeholder="0 = 不限（沿用组配置）" style="width: 100%" aria-label="最低点赞数" />
+        </ElFormItem>
+        <ElFormItem label="最低收藏数">
+          <ElInputNumber v-model="form.min_favorites" :min="0" :max="5" :step="1" placeholder="0 = 不限（沿用组配置）" style="width: 100%" aria-label="最低收藏数" />
         </ElFormItem>
         <ElFormItem label="连续失败熔断阈值">
           <ElInputNumber v-model="form.consecutive_fail_limit" :min="1" :step="1" placeholder="全局默认" style="width: 100%" />

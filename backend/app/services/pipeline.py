@@ -1,3 +1,4 @@
+import re
 import time
 from collections.abc import Callable, Iterable
 from typing import Any, TypeVar
@@ -9,12 +10,31 @@ T = TypeVar("T")
 
 
 def title_matches_keywords(title: str, keywords: list[str]) -> bool:
+    """标题是否命中关键词。
+
+    规则：任一关键词的「全部词元」都出现在标题中即命中（AND 语义，按词元切分）。
+
+    ⚠️ 2026-11-05 抖音扩充实测修正：多关键词查询（如「宁波 咖啡」）会搜出
+    标题只含其中一词的结果（如「#宁波探店」「#宁波咖啡」），若按整串连续子串匹配
+    会把 15/16 条真实命中误判为不命中而跳过。因此按空白/标签分隔切词元，
+    要求「每个词元都出现」，任一关键词满足即算命中。
+
+    单关键词行为与旧版一致（词元只有一个 → 等价于子串包含）。
+    """
     normalized = (title or "").strip().casefold()
-    return bool(normalized) and any(
-        keyword.strip().casefold() in normalized
-        for keyword in keywords
-        if keyword.strip()
-    )
+    if not normalized:
+        return False
+    for keyword in keywords or []:
+        raw = (keyword or "").strip().casefold()
+        if not raw:
+            continue
+        # 词元切分：空白 + 常见标签/标点分隔符（#、、，等）
+        tokens = [t for t in re.split(r"[\s#，,、。｜|/·\-—_:：]+", raw) if t]
+        if not tokens:
+            continue
+        if all(token in normalized for token in tokens):
+            return True
+    return False
 
 
 def run_stage(operation: Callable[[], T], attempts: int, delay_seconds: float) -> T:

@@ -1,6 +1,14 @@
 import axios from 'axios'
 import qs from 'qs'
-import { goLogin, isLoginPage } from '@/utils/navigation'
+import {
+  goLogin,
+  isLoginPage,
+  markForceLogout,
+  isAuth401BreakerOpen,
+  isAuthLoginUrl,
+  recordAuth401Failure,
+  resetAuth401Consecutive,
+} from '@/utils/navigation'
 
 /**
  * 解析后端 base URL,优先级:
@@ -20,5 +28,44 @@ export const http = axios.create({
   timeout: Number(import.meta.env.VITE_API_TIMEOUT_MS),
   paramsSerializer: (params) => qs.stringify(params, { arrayFormat: 'repeat' }),
 })
-http.interceptors.request.use(config=>{const token=localStorage.getItem('token');if(token) config.headers.Authorization=`Bearer ${token}`;return config})
-http.interceptors.response.use(r=>r,e=>{if(e.response?.status===401&&!isLoginPage()&&!e.config?.skipAuthRedirect){localStorage.removeItem('token');import('@/stores/user').then(({useUserStore})=>{try{useUserStore().clear()}catch{/* pinia 未就绪时静默 */}});goLogin()}return Promise.reject(e)})
+http.interceptors.request.use((config) => {
+  // 401 熔断:连续 401 达阈值后短路一切非登录请求(零网络流量),
+  // 避免过期 token 期间轮询/竞态请求逐个真打后端吃 401(HTTP 401 Storm,2026-11-12)。
+  if (isAuth401BreakerOpen(config.url)) {
+    return Promise.reject(
+      new axios.Cancel(`401 breaker open: request to ${config.url} blocked client-side`),
+    )
+  }
+  const token = localStorage.getItem('token')
+  if (token) config.headers.Authorization = `Bearer ${token}`
+  return config
+})
+http.interceptors.response.use(
+  (r) => {
+    resetAuth401Consecutive()
+    return r
+  },
+  (e) => {
+    if (e.response?.status === 401) {
+      recordAuth401Failure(e.config?.url)
+    }
+    if (
+      e.response?.status === 401 &&
+      !isLoginPage() &&
+      !e.config?.skipAuthRedirect &&
+      !isAuthLoginUrl(e.config?.url)
+    ) {
+      localStorage.removeItem('token')
+      markForceLogout()
+      import('@/stores/user').then(({ useUserStore }) => {
+        try {
+          useUserStore().clear()
+        } catch {
+          /* pinia 未就绪时静默 */
+        }
+      })
+      goLogin()
+    }
+    return Promise.reject(e)
+  },
+)

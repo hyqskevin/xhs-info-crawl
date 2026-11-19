@@ -35,6 +35,9 @@ const mocks = vi.hoisted(() => ({
   updateXhsAccount: vi.fn().mockResolvedValue({ data: { data: {} } }),
   deleteXhsAccount: vi.fn().mockResolvedValue({ data: { data: {} } }),
   openXhsAccountLogin: vi.fn().mockResolvedValue({ data: { data: { session: 'main' } } }),
+  // 2026-11-10：点击 cdp_port 改为纯 CDP 只读探测（不再拉起 Chrome 窗口，避免残留空白页）
+  xhsAccountProfileProbe: vi.fn().mockResolvedValue({ data: { data: { logged_in: true, reason: null, cdp_port: 9223, blank_tabs: 0 } } }),
+  cleanupXhsAccountBlankTabs: vi.fn().mockResolvedValue({ data: { data: { closed: 0 } } }),
   checkXhsAccountLogin: vi.fn().mockResolvedValue({ data: { data: { id: 1, name: '主账号', remark: '日常', session_name: 'main', enabled: true, priority: 1, login_status: 'logged_in', logged_in: true, raw: { username: '小红' } } } }),
   keywordGroups: vi.fn().mockResolvedValue({ data: { data: { items: [] } } }),
   bloggerGroups: vi.fn().mockResolvedValue({ data: { data: { items: [] } } }),
@@ -413,7 +416,8 @@ describe('SettingsView', () => {
     expect(text, 'Profile 端口应展示').toContain('9223')
   })
 
-  it('opens the bound profile chrome when clicking the cdp port', async () => {
+  it('probes the bound profile chrome when clicking the cdp port', async () => {
+    // 2026-11-10 行为变更：点击端口只做无副作用 CDP 探测，不拉起 Chrome 窗口
     const success = vi.spyOn(ElMessage, 'success')
     mocks.xhsAccounts = vi.fn().mockResolvedValue({ data: { data: [
       { id: 1, name: '主账号', session_name: 'main', profile: 'dapsmxcw', cdp_port: 9223, enabled: true, priority: 1, login_status: 'logged_in' },
@@ -427,8 +431,27 @@ describe('SettingsView', () => {
     await portButton!.trigger('click')
     await flushPromises()
 
-    expect(mocks.openXhsAccountLogin).toHaveBeenCalledWith(1)
+    expect(mocks.xhsAccountProfileProbe).toHaveBeenCalledWith(1)
+    expect(mocks.openXhsAccountLogin).not.toHaveBeenCalled()
     expect(success).toHaveBeenCalledWith(expect.stringContaining('9223'))
+  })
+
+  it('warns instead of launching chrome when the profile instance is not running', async () => {
+    const warning = vi.spyOn(ElMessage, 'warning')
+    mocks.xhsAccountProfileProbe.mockResolvedValueOnce({ data: { data: { logged_in: false, reason: 'no_instance', cdp_port: 9223, blank_tabs: 0 } } })
+    mocks.xhsAccounts = vi.fn().mockResolvedValue({ data: { data: [
+      { id: 1, name: '主账号', session_name: 'main', profile: 'dapsmxcw', cdp_port: 9223, enabled: true, priority: 1, login_status: 'logged_out' },
+    ] } })
+    mockRoute.query = { tab: 'xhs-accounts' }
+    const wrapper = mount(SettingsView, { attachTo: document.body, global: { plugins: [ElementPlus] } })
+    await flushPromises()
+
+    const portButton = wrapper.findAll('button').find((b) => b.text().includes('9223'))
+    await portButton!.trigger('click')
+    await flushPromises()
+
+    expect(mocks.openXhsAccountLogin).not.toHaveBeenCalled()
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('9223'))
   })
 
   it('saves profile field when editing an account', async () => {

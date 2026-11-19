@@ -63,12 +63,43 @@ def resolve_extension_dir(settings: Settings) -> Path | None:
         return cached
 
     # 从 chrome-pool 任一已装实例提取（用户曾手动装过一次即可）
-    pool_root = settings.resolve_project_path(settings.chrome_user_data_dir)
-    if pool_root.is_dir():
+    # 2026-11-07：扫多个候选根目录 —— 项目根 .env 与 backend/.env 的
+    # CHROME_USER_DATA_DIR 指向不同位置（相对路径 vs 绝对路径），
+    # 只扫 resolve_project_path() 那一个会漏掉真实在用的实例目录 → 扩展提取不到
+    # → resolve 返回 None → 实例以 --headless=new 无扩展启动 → opencli 无法驱动。
+    for pool_root in _pool_root_candidates(settings):
+        if not pool_root.is_dir():
+            continue
         for installed in sorted(pool_root.glob(f"*/Default/Extensions/{BROWSER_BRIDGE_EXTENSION_ID}/*")):
             if _has_manifest(installed):
                 return _extract_to_cache(installed, cache_root)
     return None
+
+
+def _pool_root_candidates(settings: Settings) -> list[Path]:
+    """chrome-pool 实例目录的全部候选位置（去重，保持优先级）。
+
+    2026-11-07：实例实际跑在 settings.data_dir/chrome-pool（.env 绝对路径），
+    而 settings.chrome_user_data_dir 可能是相对路径（解析到项目内另一处）。
+    两处都要扫，否则会漏。
+    """
+    candidates: list[Path] = []
+
+    def _add(p: Path | None) -> None:
+        if p is not None and p not in candidates:
+            candidates.append(p)
+
+    # 1) .env 里声明的（可能是相对路径 → 解析到项目内）
+    try:
+        _add(settings.resolve_project_path(settings.chrome_user_data_dir))
+    except Exception:
+        pass
+    # 2) 运行数据目录下的（.env 绝对路径时就是这里 = 实例真实位置）
+    try:
+        _add(settings.data_dir / "chrome-pool")
+    except Exception:
+        pass
+    return candidates
 
 
 # ── CDP 探测辅助（extension-status 端点用）──────────────────────────────────
@@ -135,7 +166,14 @@ def wait_browser_session_ready(
     deadline = time.monotonic() + max(timeout_s, 0)
     while True:
         try:
-            adapter.run(["browser", session_name, "state"], timeout=3)
+            # opencli v2：browser 子命令用 --session 选项（位置参数形式已失效）
+            browser_args = getattr(adapter, "_browser_args", None)
+            args = (
+                browser_args("state")
+                if callable(browser_args)
+                else ["browser", session_name, "state"]
+            )
+            adapter.run(args, timeout=3)
             return True
         except OpenCLITimeout:
             pass

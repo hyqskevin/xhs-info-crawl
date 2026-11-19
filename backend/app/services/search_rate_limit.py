@@ -18,19 +18,28 @@ _TZ = ZoneInfo("Asia/Shanghai")
 
 
 class SearchRateLimiter:
-    """任务内关键词搜索间隔控制：第一次 next_delay() 返回 None，之后返回 uniform(min, max)。"""
+    """任务内关键词搜索间隔控制：第一次 next_delay() 返回 None，之后返回 uniform(min, max)。
 
-    def __init__(self, interval_min: float, interval_max: float, uniform=None):
+    backoff（可选）：账号级自适应退避器。被风控的账号，其搜索间隔会被放大
+    （最终间隔 = 基准 uniform × 退避倍率）。账号维度由调用方通过
+    ``next_delay(account=...)`` 传入。
+    """
+
+    def __init__(self, interval_min: float, interval_max: float, uniform=None, backoff=None):
         self._min = interval_min
         self._max = interval_max
         self._uniform = uniform or random.uniform
         self._calls = 0
+        self._backoff = backoff
 
-    def next_delay(self) -> float | None:
+    def next_delay(self, account: str | None = None) -> float | None:
         self._calls += 1
         if self._calls == 1:
             return None
-        return self._uniform(self._min, self._max)
+        delay = self._uniform(self._min, self._max)
+        if self._backoff is not None and account:
+            delay *= self._backoff.multiplier(account)
+        return delay
 
 
 def iso_week_key(now: datetime | None = None) -> str:

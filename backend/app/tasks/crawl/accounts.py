@@ -124,23 +124,39 @@ def wait_for_login(adapter, settings, timeout=None) -> bool:
         time.sleep(max(interval, 0))
 
 
-def open_account_login(adapter, settings, session_name=None, log_sink=None) -> bool:
-    """在指定账号（adapter 已带其 cdp_endpoint 路由）上打开小红书登录页，让用户扫码。
+def open_account_login(adapter, settings, session_name=None, log_sink=None, platform: str = "xhs") -> bool:
+    """在指定账号（adapter 已带其 cdp_endpoint 路由）上打开平台登录页，让用户扫码。
 
     复用 opencli ``browser <session> open <url> --window foreground``。
+    2026-11-06：支持抖音（platform="douyin" → douyin_login_url），流程与小红书一致。
+
     失败返回 False 不抛错；log_sink 非空时记录失败原因（2026-09-11 spec：
     此前失败被静默吞掉 → PAUSED 后 fallback 打开系统默认 Chrome，用户看到
     "默认 profile 在登录"却不知道真正原因）。
     """
     session = session_name or adapter.session
+    login_url = (
+        settings.douyin_login_url
+        if platform == "douyin"
+        else settings.xhs_login_url
+    )
 
     def _log(msg: str) -> None:
         if log_sink is not None:
             log_sink(f"账号 {session} 打开登录页失败：{msg}")
 
     try:
+        # opencli v2 的 browser 子命令用 --session 选项（位置参数形式已失效，
+        # 2026-11-06 实测报 "unknown command 'xhs-account-1'"）→ 复用 adapter 的
+        # 版本自适应构造（v1: browser <session> ... / v2: browser --session <name> ...）
+        browser_args = getattr(adapter, "_browser_args", None)
+        args = (
+            browser_args("open", login_url, "--window", "foreground")
+            if callable(browser_args)
+            else ["browser", session, "open", login_url, "--window", "foreground"]
+        )
         result = adapter.run(
-            ["browser", session, "open", settings.xhs_login_url, "--window", "foreground"],
+            args,
             enforce_execution=False,
             timeout=15,
         )

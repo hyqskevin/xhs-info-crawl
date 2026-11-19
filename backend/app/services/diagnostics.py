@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shutil
 import socket
@@ -27,6 +28,30 @@ logger = logging.getLogger(__name__)
 def _iso_now() -> str:
     from app.core.timeutil import now_cn
     return now_cn().isoformat()
+
+
+def opencli_default_profile() -> str | None:
+    """读取 opencli 默认 profile（contextId）。
+
+    opencli v2 把默认 profile 存在 ``~/.opencli/browser-profiles.json`` 的
+    ``defaultContextId`` 字段；该 profile 是 daemon 自身的「默认连接」，
+    并非某账号专属。仪表盘据此把账号绑定的 profile 标为「默认/专属」，
+    提示用户把默认 profile 改绑到专属 profile，避免串号与静默回退。
+
+    任何异常（文件缺失、格式错、权限）一律返回 ``None``（降级：不标记默认，
+    不影响其余诊断）。
+    """
+    try:
+        cfg_path = os.path.join(os.path.expanduser("~"), ".opencli", "browser-profiles.json")
+        if not os.path.isfile(cfg_path):
+            return None
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return data.get("defaultContextId") or None
+    except Exception as exc:  # pragma: no cover - 防御：文件缺失/坏 JSON 不阻断诊断
+        logger.warning("opencli_default_profile read failed: %s", exc)
+    return None
 
 
 def _safe_version(bin_path: str, timeout: float = 5.0) -> str | None:
@@ -66,11 +91,49 @@ def _parse_opencli_version(text: str | None) -> tuple[int, int, int] | None:
 
 
 def _parse_daemon_status(text: str) -> dict[str, Any]:
-    """解析 ``opencli daemon status`` 输出。"""
+    """解析 ``opencli daemon status`` 输出。
+
+    2026-11-07 适配 opencli v2.0.2：输出从 v1 文本行（``Daemon: running`` /
+    ``Extension: connected``）改为 JSON 信封 ``{"ok":true,"data":{...}}``。
+    v2 关键语义：全局 ``extensionConnected=false`` 仅表示「无默认选中 profile」，
+    各 profile 的真实连接状态在 ``data.profiles[].extensionConnected`` 里。
+    诊断口径：任一 profile 扩展在线即视为 extension_connected=True。
+    """
+    # v2 JSON 路径
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict) and payload.get("ok") and isinstance(payload.get("data"), dict):
+            data = payload["data"]
+            profiles = data.get("profiles") or []
+            profile_ids = [p.get("contextId") for p in profiles if isinstance(p, dict) and p.get("contextId")]
+            any_ext = any(
+                p.get("extensionConnected") for p in profiles if isinstance(p, dict)
+            )
+            return {
+                "daemon_running": bool(data.get("ok")) or data.get("pid") is not None,
+                # v2 全局 extensionConnected 是「当前选中 profile 是否连接」；
+                # 诊断要的是「有没有 profile 在线」→ 用 profiles 聚合
+                "extension_connected": bool(any_ext),
+                "profiles": profile_ids,
+                # 2026-11-10：保留每个 profile 的扩展连接状态，
+                # 供「账号 → 它的 profile 是否扩展在线」的精确判定
+                "profile_ext": {
+                    p.get("contextId"): bool(p.get("extensionConnected"))
+                    for p in profiles
+                    if isinstance(p, dict) and p.get("contextId")
+                },
+                "daemon_port": None,
+            }
+    # v1 文本路径（保留兼容）
     result: dict[str, Any] = {
         "daemon_running": None,
         "extension_connected": None,
         "profiles": [],
+        "profile_ext": {},
         "daemon_port": None,
     }
     for line in text.splitlines():
@@ -167,6 +230,10 @@ def probe_xhs_login(settings: Settings, db=None) -> dict[str, Any]:
             "logged_in": acc.login_status == "logged_in",
             "user_id": acc.platform_user_id,
             "username": None,
+            # 2026-11-10：透出 profile（opencli profile 别名），供仪表盘展示账号绑定了哪个 Chrome profile。
+            # 此前该字段缺失 → 仪表盘"检测不到 profile"
+            "profile": acc.profile,
+            "cdp_port": acc.cdp_port,
         })
 
     logged_in = any(a["logged_in"] for a in accounts_status)
@@ -174,6 +241,8 @@ def probe_xhs_login(settings: Settings, db=None) -> dict[str, Any]:
         "logged_in": logged_in,
         "reason": None if logged_in else ("auth_required" if accounts_rows else None),
         "accounts": accounts_status,
+        # 透出 opencli 默认 profile（contextId），供前端标记账号是否绑在默认 profile 上
+        "default_profile": opencli_default_profile(),
     }
 
 
@@ -231,27 +300,40 @@ def probe_xhs_pool(settings: Settings, db=None) -> dict[str, Any]:
         "reason": None,
     }
 
-    # 收集每账号扩展状态（2026-09-03）：chrome_pool.get() 不启动新实例，仅检查 alive
+    # 收集每账号扩展状态（2026-09-03）。
+    # 2026-11-10 修正：原来用 chrome_pool.get(session_name).alive() 判断，
+    # 但账号的 Chrome 实例是 **opencli daemon 托管**的（不是 ChromePool 拉起的），
+    # 内存池里根本没有这些实例 → 永远 alive=False → 仪表盘账号状态全错。
+    # 改为：实时打账号自己的 CDP 端口探活 + 读扩展登记的真实 contextId。
     if db is not None:
         try:
-            from app.services.chrome_pool import get_global_chrome_pool
-            pool = get_global_chrome_pool()
-        except Exception:
-            pool = None
-        if pool is not None:
-            accounts_rows = list(db.scalars(
-                select(XhsAccount).where(XhsAccount.enabled.is_(True))
-                .order_by(XhsAccount.priority, XhsAccount.id)
-            ).all())
-            for acc in accounts_rows:
-                instance = pool.get(acc.session_name)
-                alive = bool(instance is not None and instance.alive())
-                base["accounts"][acc.session_name] = {
-                    "account_name": acc.name,
-                    "chrome_alive": alive,
-                    # 单 daemon 多 profile：ext 是否连上要看该 session 是否在 profiles 列表
-                    "extension_connected": alive,
-                }
+            from app.services.profile_probe import cdp_alive, read_live_context_id
+        except Exception:  # pragma: no cover - 防御：探测模块不可用不阻断诊断
+            cdp_alive = None  # type: ignore[assignment]
+            read_live_context_id = None  # type: ignore[assignment]
+        accounts_rows = list(db.scalars(
+            select(XhsAccount).where(XhsAccount.enabled.is_(True))
+            .order_by(XhsAccount.priority, XhsAccount.id)
+        ).all())
+        for acc in accounts_rows:
+            endpoint = f"http://127.0.0.1:{acc.cdp_port}" if acc.cdp_port else None
+            alive = bool(cdp_alive(endpoint)) if (cdp_alive and endpoint) else False
+            live_ctx = None
+            if alive and read_live_context_id is not None:
+                try:
+                    live_ctx = read_live_context_id(endpoint)
+                except Exception as exc:  # noqa: BLE001 - 探测失败不阻断
+                    logger.info("read_live_context_id 失败（%s）：%s", acc.name, exc)
+            base["accounts"][acc.session_name] = {
+                "account_name": acc.name,
+                "chrome_alive": alive,
+                # 单 daemon 多 profile：ext 是否连上要看该 session 是否在 profiles 列表
+                "extension_connected": alive,
+                # 该账号绑定的 profile + 实例实时登记的真实 contextId（不一致 = 绑反了）
+                "profile": acc.profile,
+                "live_context_id": live_ctx,
+                "cdp_port": acc.cdp_port,
+            }
 
     if not resolved:
         base["reason"] = f"opencli 不在 PATH，请设置 OPENCLI_BIN 环境变量指向 {bin_name} 的绝对路径"
@@ -284,20 +366,39 @@ def probe_xhs_pool(settings: Settings, db=None) -> dict[str, Any]:
         parsed = _parse_daemon_status(output)
         base["daemon_running"] = parsed["daemon_running"]
         base["extension_connected"] = parsed["extension_connected"]
-        base["profiles"] = parsed["profiles"]
         base["daemon_port"] = parsed["daemon_port"]
+        # 2026-11-10：profiles 过滤掉 opencli **默认 profile**。
+        # daemon 返回的是全局视角（含用户日常那个 Chrome），
+        # 仪表盘直接渲染的话用户第一眼看到的是默认 profile → 误以为绑错。
+        default_ctx = opencli_default_profile()
+        all_profiles = list(parsed.get("profiles") or [])
+        account_profiles = {
+            info.get("live_context_id") or info.get("profile")
+            for info in base["accounts"].values()
+            if info.get("live_context_id") or info.get("profile")
+        }
+        base["default_profile"] = default_ctx
+        base["all_profiles"] = all_profiles
+        filtered = [p for p in all_profiles if p != default_ctx or p in account_profiles]
+        # 一个账号专属 profile 都没有时退回全量（至少让诊断有信息），
+        # 默认 profile 由 ``default_profile`` 字段单独标注
+        base["profiles"] = filtered or all_profiles
         if not parsed["daemon_running"]:
             base["reason"] = "daemon 未运行"
         elif not parsed["extension_connected"]:
             base["reason"] = "浏览器扩展未连接"
-        elif not parsed["profiles"]:
+        elif not base["profiles"]:
             base["reason"] = "未找到已连接的浏览器 profile"
-        # 修正每账号 extension_connected：只在全局 extension_connected 为 True 且 Chrome alive 时为 True
-        if base["accounts"]:
-            for sess, info in base["accounts"].items():
-                info["extension_connected"] = bool(
-                    info["chrome_alive"] and parsed["extension_connected"]
-                )
+        # 修正每账号 extension_connected：
+        # ① Chrome 实例必须活着（实时 CDP 探活）
+        # ② 该账号绑定的 profile 必须在 daemon 里且扩展在线
+        #    （全局 extension_connected 只说明「有任一 profile 在线」，
+        #     不能推出「每个账号的 profile 都在线」）
+        profile_ext = parsed.get("profile_ext") or {}
+        for sess, info in base["accounts"].items():
+            ctx = info.get("live_context_id") or info.get("profile")
+            ext_on = bool(profile_ext.get(ctx)) if ctx else False
+            info["extension_connected"] = bool(info["chrome_alive"] and ext_on)
         return base
 
     # CDP 模式（版本 <1.8.5 或兜底路径 daemon 失败）
@@ -308,8 +409,17 @@ def probe_xhs_pool(settings: Settings, db=None) -> dict[str, Any]:
     sessions: list[dict[str, Any]] = []
     if reachable:
         try:
+            # opencli v2：browser list 已移除 → 改用 browser tab list
+            # （v1: browser list / v2: browser tab list）
+            from app.services.opencli_version import detect_major_version
+
+            list_args = (
+                [resolved, "browser", "tab", "list", "--format", "json"]
+                if detect_major_version(resolved) >= 2
+                else [resolved, "browser", "list", "--format", "json"]
+            )
             proc = subprocess.run(
-                [resolved, "browser", "list", "--format", "json"],
+                list_args,
                 capture_output=True,
                 text=True,
                 timeout=5.0,
@@ -348,4 +458,8 @@ def probe_snapshot(settings: Settings, db=None) -> dict[str, Any]:
             logger.warning("probe_snapshot %s unexpected error: %s", name, exc)
             sections[name] = {"ok": False, "reason": str(exc)}
     sections["checked_at"] = _iso_now()
+    # 2026-11-10：透出 opencli 默认 profile（contextId），供仪表盘把账号绑定的
+    # profile 标记为「默认/专属」。默认 profile 是 daemon 自身默认连接，非账号专属，
+    # 绑在它上面会串号 + 静默回退默认 Chrome，应提示用户改绑专属 profile。
+    sections["default_profile"] = opencli_default_profile()
     return sections

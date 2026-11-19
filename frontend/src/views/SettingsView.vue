@@ -107,7 +107,7 @@ async function load() {
 function resetForm() {
   Object.keys(form).forEach((key) => delete form[key])
   if (tab.value === 'cities') Object.assign(form, { name: '', recent_filter: '一周内', enabled: true })
-  else if (tab.value === 'xhs-accounts') Object.assign(form, { name: '', remark: '', profile: '', platform_user_id: '', cdp_port: null, enabled: true, priority: 0 })
+  else if (tab.value === 'xhs-accounts') Object.assign(form, { name: '', remark: '', profile: '', platform_user_id: '', cdp_port: null, enabled: true, priority: 0, platform: 'xhs' })
   else Object.assign(form, { platform_user_id: '', username: '', profile_url: '', city_codes: [], enabled: true, max_notes_per_crawl: 0 })
 }
 
@@ -208,19 +208,40 @@ async function pollLoginStatus(row: any, maxAttempts = 24) {
 }
 
 async function openProfilePort(row: any) {
-  // 点击端口在前台打开该账号绑定的 Chrome profile 实例（复用 open-login 拉起链路）
+  // 2026-11-10：点击端口只做**无副作用探测**（纯 CDP 只读），不再拉起 Chrome 窗口。
+  // 原实现调 openXhsAccountLogin（复用 open-login 链路）→ adapter.check_login(foreground=True)
+  // → 拉前台 + 在 about:blank 上 eval 失败后再开新 tab（「保留不关」）
+  // → 用户看到一堆多余空白页，且每次点击都多一个。
+  // 现在：先探测（零副作用）；只有 Chrome 没运行时才提示需要「扫码登录」启动实例。
   openingLoginId.value = row.id
   try {
-    const res = await api.openXhsAccountLogin(row.id)
-    const port = res.data.data?.port ?? row.cdp_port
-    ElMessage.success(`已打开「${row.name}」的 Chrome（端口 ${port}），正在自动检测登录…`)
+    const res = await api.xhsAccountProfileProbe(row.id)
+    const data = res.data.data || {}
+    const port = data.cdp_port ?? row.cdp_port
+    if (data.reason === 'no_instance') {
+      ElMessage.warning(`「${row.name}」的 Chrome 未运行（端口 ${port}），请点「扫码登录」启动`)
+      await load()
+      return
+    }
+    if (data.logged_in) {
+      ElMessage.success(`「${row.name}」已登录（端口 ${port}）`)
+    } else {
+      ElMessage.warning(`「${row.name}」未检测到登录（端口 ${port}），可在该窗口扫码后点「检测环境」`)
+    }
+    // 顺带清理探测遗留的空白页
+    if ((data.blank_tabs || 0) > 0) {
+      try {
+        await api.cleanupXhsAccountBlankTabs(row.id)
+      } catch {
+        /* 清理失败不打扰用户 */
+      }
+    }
     await load()
-    await pollLoginStatus(row)
   } catch (error: any) {
     const reason =
       error.response?.data?.message ||
       error.response?.data?.detail ||
-      '打开 profile 失败'
+      '探测 profile 失败'
     ElMessage.error(reason)
   } finally {
     openingLoginId.value = null
@@ -417,11 +438,18 @@ onMounted(load)
     />
 
     <ElCard v-if="tab === 'xhs-accounts'" shadow="never" class="config-card">
-      <template #header>小红书账号配置 <span class="config-hint">每个账号独立 Chrome 实例 + 独立 Cookie</span></template>
+      <template #header>采集账号配置 <span class="config-hint">每个账号独立 Chrome 实例 + 独立 Cookie（小红书走 API 优先通道，抖音走 opencli douyin）</span></template>
       <ElTable :data="pagedRows" @selection-change="(rows: any[]) => (xhsAccountsSelectedIds = rows.map((r: any) => r.id))">
         <ElTableColumn type="selection" width="50" />
         <ElTableColumn prop="name" label="账号名称" min-width="140" />
-        <ElTableColumn prop="platform_user_id" label="小红书账号 ID" min-width="180" show-overflow-tooltip>
+        <ElTableColumn prop="platform" label="平台" width="90">
+          <template #default="scope">
+            <ElTag :type="scope.row.platform === 'douyin' ? 'warning' : 'success'">
+              {{ scope.row.platform === 'douyin' ? '抖音' : '小红书' }}
+            </ElTag>
+          </template>
+        </ElTableColumn>
+        <ElTableColumn prop="platform_user_id" label="平台账号 ID" min-width="180" show-overflow-tooltip>
           <template #default="scope">
             <span v-if="scope.row.platform_user_id">{{ scope.row.platform_user_id }}</span>
             <span v-else style="color: #909399">扫码后自动读取</span>
@@ -498,6 +526,33 @@ onMounted(load)
           </ElFormItem>
           <ElFormItem label="并发调用数">
             <ElInputNumber v-model="systemConfig.minimax_concurrency" :min="1" :max="4" :step="1" style="width: 100%" />
+          </ElFormItem>
+        </div>
+
+        <div class="config-group">
+          <h4 class="config-group-title">采集通道</h4>
+          <ElFormItem label="API 优先抓取">
+            <ElSwitch v-model="systemConfig.api_first_enabled" />
+            <span class="form-hint">开启后搜索/详情/博主笔记优先走小红书内部 API（快 20 倍以上，数据结构化）；API 失效（登录态过期/签名失败/限流）时自动回退浏览器通道。关闭则完全走浏览器通道（旧行为）。</span>
+          </ElFormItem>
+          <ElFormItem label="图片下载通道">
+            <ElSelect v-model="systemConfig.image_download_channel" style="width: 100%">
+              <ElOption label="跟随适配器（API 优先，失败回退浏览器）" value="adapter" />
+              <ElOption label="强制浏览器通道（opencli）" value="opencli" />
+            </ElSelect>
+            <span class="form-hint">API 通道图片来自详情接口直链；浏览器通道走 opencli download。一般保持默认即可。</span>
+          </ElFormItem>
+        </div>
+
+        <div class="config-group">
+          <h4 class="config-group-title">抖音采集</h4>
+          <ElFormItem label="浏览器命令超时（秒）">
+            <ElInputNumber v-model="systemConfig.douyin_browser_command_timeout" :min="30" :max="600" :step="30" style="width: 100%" />
+            <span class="form-hint">抖音页面 JS 渲染慢，默认 30 秒会报「did not render result cards」，建议 ≥120 秒。</span>
+          </ElFormItem>
+          <ElFormItem label="抖音 sec_uid">
+            <ElInput v-model="systemConfig.douyin_sec_uid" placeholder="抖音用户主页 ID 尾段（MS4wLjABAAAA...），用于抓取博主视频列表" />
+            <span class="form-hint">留空时用当前登录账号的主页。抖音博主主页 URL 里的最后一段即是。</span>
           </ElFormItem>
         </div>
 
@@ -649,6 +704,13 @@ onMounted(load)
         <ElFormItem label="启用"><ElSwitch v-model="form.enabled" /></ElFormItem>
       </template>
       <template v-else-if="tab === 'xhs-accounts'">
+        <ElFormItem label="采集平台">
+          <ElSelect v-model="form.platform" style="width: 100%">
+            <ElOption label="小红书" value="xhs" />
+            <ElOption label="抖音" value="douyin" />
+          </ElSelect>
+          <div class="form-hint">抖音账号走 opencli douyin 命令族；小红书账号走 API 优先通道。账号登录态各自独立。</div>
+        </ElFormItem>
         <ElFormItem label="小红书账号名称">
           <ElInput v-model="form.name" placeholder="例如：主账号 / hanamaki（用来标识账号的友好名）" />
         </ElFormItem>

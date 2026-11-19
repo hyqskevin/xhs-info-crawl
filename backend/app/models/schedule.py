@@ -33,6 +33,10 @@ class ScheduledCrawl(Base):
     keyword_group_ids: Mapped[list] = mapped_column(JSON, default=list)
     blogger_group_ids: Mapped[list] = mapped_column(JSON, default=list)
     recent_filter: Mapped[str | None] = mapped_column(String(16), nullable=True, default=None)
+    # 任务级最低点赞/收藏阈值（2026-11-10，spec: schedule-min-engagement-design）
+    # 0 = 不限（沿用组配置阈值）；>0 与组阈值取更严格者（max）后生效
+    min_likes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    min_favorites: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_fired_slot: Mapped[str | None] = mapped_column(String(16), nullable=True, default=None)
     # 跨运行失败熔断（spec: 2026-08-19-schedule-circuit-breaker-retry-design.md）
     # None → 回退全局 settings.schedule_consecutive_fail_limit / schedule_retry_interval_minutes

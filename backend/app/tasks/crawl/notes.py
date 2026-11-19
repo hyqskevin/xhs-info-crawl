@@ -24,6 +24,8 @@ from app.models.note import Note, NoteImage
 from app.models.task import CrawlTask
 from app.services.archive import archive_task_folder, archive_task_result
 from app.services.dedup import create_note_duplicate_candidates
+from app.services.engagement import parse_count
+from app.services.engagement_filter import passes_min_engagement
 from app.services.extraction import extract_activities
 from app.services.minimax import MiniMaxClient
 from app.services.note_id_published_at import note_id_published_at
@@ -89,8 +91,10 @@ def load_excluded_words_for_city(db, city: str) -> set[str]:
 def _extract_engagement(detail: dict, field: str) -> int | None:
     """从 opencli note 详情中提取互动数。
 
-    字段名映射：opencli 实际返回可能是 liked_count / collected_count 等。
-    实施时若已确认实际字段名，替换候选列表。
+    两条通道的字段名（2026-11-11 实测确认）：
+    - opencli DOM 通道（normalize_note 展开 field/value）：likes / collects / comments，
+      值是 DOM 文本，大数字为「1.2万」形式 → 必须 parse_count 解析
+    - API 通道（note_card_to_detail）：like_count / collect_count / comment_count，值是 int
     """
     if not isinstance(detail, dict):
         return None
@@ -101,10 +105,10 @@ def _extract_engagement(detail: dict, field: str) -> int | None:
     }.get(field, (field,))
     for key in candidates:
         if key in detail and detail[key] is not None:
-            try:
-                return int(detail[key])
-            except (TypeError, ValueError):
-                return None
+            parsed = parse_count(detail[key])
+            if parsed is not None:
+                return parsed
+            # 该候选存在但解析失败（如非数字文本）→ 继续尝试下一候选
     return None
 
 
@@ -171,6 +175,59 @@ def prepare_existing_note(db, source_url: str) -> bool:
     return False
 
 
+def filter_pending_notes(db, results: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
+    """过滤掉已 PROCESSED 的笔记，保留待处理/未完成的笔记。
+
+    已 PROCESSED 说明提取阶段已完成，再跑一遍是浪费；DOWNLOADED / OCR_DONE 等
+    未完成状态**必须保留** —— 阶段 1.5 的断点恢复依赖它们。
+
+    spec: 2026-09-12-crawl-resume-checkpoint §3.4（简化方案：已 DOWNLOADED 的笔记
+    跳过下载，直接进阶段 1.5）
+    """
+    pending: list[tuple[str, dict]] = []
+    for city, item in results:
+        source_url = item.get("url") or ""
+        platform_note_id = extract_platform_note_id(source_url)
+        note = db.scalar(
+            select(Note).where(
+                Note.platform_note_id == platform_note_id
+                if platform_note_id
+                else Note.source_url == source_url
+            )
+        )
+        if note is not None and note.status == "PROCESSED":
+            continue
+        pending.append((city, item))
+    return pending
+
+
+def update_staged_note_ids(db, task: CrawlTask, note_id: str) -> None:
+    """把刚下载完成的笔记 ID 记入 resume_state.staged_note_ids。
+
+    阶段 1 每完成一篇即调用，用于阶段 1 中断后的断点恢复。
+    """
+    if not note_id:
+        return
+    state = dict(task.resume_state) if isinstance(task.resume_state, dict) else {}
+    ids = list(state.get("staged_note_ids") or [])
+    if note_id not in ids:
+        ids.append(note_id)
+    state["staged_note_ids"] = ids
+    task.resume_state = state
+    db.commit()
+
+
+def remove_from_staged_note_ids(db, task: CrawlTask, note_id: str) -> None:
+    """OCR 完成后把笔记 ID 从 resume_state.staged_note_ids 移除。"""
+    if not note_id:
+        return
+    state = dict(task.resume_state) if isinstance(task.resume_state, dict) else {}
+    ids = [i for i in (state.get("staged_note_ids") or []) if i != note_id]
+    state["staged_note_ids"] = ids
+    task.resume_state = state
+    db.commit()
+
+
 def download_note(
     db,
     task: CrawlTask,
@@ -180,6 +237,10 @@ def download_note(
     adapter: OpenCLIAdapter,
     settings,
     excluded_words: set[str] | None = None,
+    rate_limiter=None,
+    account_key: str = "default",
+    min_likes: int = 0,
+    min_favorites: int = 0,
 ) -> StagedNote | None:
     """阶段 1：下载笔记详情 + 图片（不 OCR），返回 StagedNote 或 None（跳过/失败）。
 
@@ -236,8 +297,34 @@ def download_note(
     delay = settings.pipeline_stage_retry_delay_seconds
     started_at = task.started_at or now_cn()
     set_progress(db, task, run_token, "DOWNLOADING", item.get("title") or note_url)
+    # 2026-11-09 下载阶段频次控制：原先下载阶段完全无节流 → 账号被小红书降权
+    # （API code=-104「您当前登录的账号没有权限访问」+ DOM SECURITY_BLOCK）。
+    if rate_limiter is not None:
+        waited = rate_limiter.wait(
+            account_key,
+            guard=lambda: assert_execution_active(db, task.id, run_token),
+        )
+        if waited > 0.5:
+            log(db, task.id, "INFO", f"下载节流：等待 {waited:.1f}s 后再取笔记详情")
     detail = run_stage(lambda: adapter.note(note_url), attempts, delay)
     assert_execution_active(db, task.id, run_token)
+    # 2026-11-10：互动数阈值**前置**到详情之后、图片之前。
+    # 原先阈值判定在 download_note 返回之后（crawl_task.py），那时图片已全部下载完 ——
+    # 一篇 20 图笔记 = 详情 1 次 + 图片 20 次请求白打，这些请求正是账号被风控的主因。
+    # 这里拿到详情就能判点赞/收藏，不达标直接返回 None（不入库、不下图）。
+    # 注意：min_likes=0 且 min_favorites=0 时本段完全跳过，行为与原来一致。
+    if min_likes > 0 or min_favorites > 0:
+        note_like = _extract_engagement(detail, "like_count")
+        note_collect = _extract_engagement(detail, "collect_count")
+        if not passes_min_engagement(note_like, note_collect, min_likes, min_favorites):
+            log(
+                db, task.id, "INFO",
+                f"min engagement filter skipped url={note_url} like={note_like} collect={note_collect} "
+                f"threshold_likes={min_likes} threshold_favorites={min_favorites}",
+            )
+            task.skipped_notes += 1
+            db.commit()
+            return None
     # 优先级 1：基于 note ID（雪花算法）反推时间戳，精度到秒，最可靠。
     # 优先级 2：DOM 文本解析（"3天前" / "07-19" 等）。
     # 优先级 3：started_at 兜底。
@@ -267,19 +354,43 @@ def download_note(
         like_count=_extract_engagement(detail, "like_count"),
         collect_count=_extract_engagement(detail, "collect_count"),
         comment_count=_extract_engagement(detail, "comment_count"),
+        # 抖音只取链接：视频直链落 media_url（不下载媒体也能拿到可访问链接）
+        media_url=detail.get("play_url") or (detail.get("image_list") or [""])[0] or None,
+        # 来源平台：适配器声明（抖音只取链接通道用 douyin）
+        platform=getattr(adapter, "platform", "xhs"),
     )
     db.add(note)
     db.flush()
-    folder = archive_task_folder(settings.archive_dir, started_at, task.id, city)
-    download_dir = folder / ".downloads" / note.platform_note_id
-    images = run_stage(lambda: adapter.download(note_url, download_dir), attempts, delay)
-    assert_execution_active(db, task.id, run_token)
-    if not images:
-        # 0 图可能是未登录/风控（退出码 0 但无产出），不告警会静默产出无图推文（2026-09-07 周报排查）
-        log(db, task.id, "WARNING", f"笔记未下载到任何图片，重试一次 url={note_url}")
+    # 平台媒体策略：抖音不做媒体下载（只取链接，2026-11-05 决策）→ 跳过下载阶段，
+    # 避免 images 为空触发「0 图」告警与无意义重试。小红书保持原行为。
+    supports_media = bool(getattr(adapter, "supports_media_download", True))
+    images: list = []
+    if supports_media:
+        folder = archive_task_folder(settings.archive_dir, started_at, task.id, city)
+        download_dir = folder / ".downloads" / note.platform_note_id
+        # 2026-11-10：图片批次节流。
+        # 背景：详情请求与图片下载是**两波**请求，原先图片波紧贴详情波发出，
+        # 一篇 20 图的笔记 = 详情 1 次 + 图片 20 次连击。
+        # 这里在同一账号的时间线上再排一次队，把两波拉开；
+        # count_toward_cooldown=False —— 冷却阈值语义是「篇数」，图片不计数。
+        if rate_limiter is not None:
+            waited = rate_limiter.wait(
+                account_key,
+                guard=lambda: assert_execution_active(db, task.id, run_token),
+                count_toward_cooldown=False,
+            )
+            if waited > 0.5:
+                log(db, task.id, "INFO", f"图片节流：等待 {waited:.1f}s 后再拉取图片")
         images = run_stage(lambda: adapter.download(note_url, download_dir), attempts, delay)
-    if not images:
-        log(db, task.id, "ERROR", f"笔记图片下载仍为空，该推文将没有图片（常见原因：账号未登录或风控），可检测登录后重爬 url={note_url}")
+        assert_execution_active(db, task.id, run_token)
+        if not images:
+            # 0 图可能是未登录/风控（退出码 0 但无产出），不告警会静默产出无图推文（2026-09-07 周报排查）
+            log(db, task.id, "WARNING", f"笔记未下载到任何图片，重试一次 url={note_url}")
+            images = run_stage(lambda: adapter.download(note_url, download_dir), attempts, delay)
+        if not images:
+            log(db, task.id, "ERROR", f"笔记图片下载仍为空，该推文将没有图片（常见原因：账号未登录或风控），可检测登录后重爬 url={note_url}")
+    else:
+        log(db, task.id, "INFO", f"跳过媒体下载（平台只取链接）：url={note_url}")
     task.downloaded_notes += 1
     db.commit()
 
@@ -317,7 +428,17 @@ def ocr_staged_note(db, task: CrawlTask, staged: StagedNote, settings) -> None:
     note = staged.note
     attempts = settings.pipeline_stage_max_retries
     delay = settings.pipeline_stage_retry_delay_seconds
-    ocr = OCRService(PaddleOCREngine(settings), settings.ocr_min_confidence) if settings.ocr_enabled else None
+    # 抖音只取链接 → 无图可 OCR → 直接跳过 OCR 引擎（省掉 PaddleOCR 模型加载开销）
+    has_images = bool(staged.images)
+    ocr = (
+        OCRService(
+            PaddleOCREngine(settings),
+            settings.ocr_min_confidence,
+            timeout_seconds=float(getattr(settings, "ocr_image_timeout_seconds", 120) or 0),
+        )
+        if (settings.ocr_enabled and has_images)
+        else None
+    )
     ocr_texts: list[str] = []
     image_rows: list[tuple] = []
     if ocr:
@@ -368,7 +489,13 @@ def ocr_staged_note(db, task: CrawlTask, staged: StagedNote, settings) -> None:
     note.status = "OCR_DONE" if ocr else "DOWNLOADED"
     task.ocr_notes += 1
     staged.image_rows = image_rows
-    staged.combined_text = f"标题：{note.title}\n正文：{note.content}\n" + "\n".join(ocr_texts)
+    # 抖音只取链接：把视频链接带进 combined_text，供 LLM 抽取阶段引用
+    # getattr 容错：测试用 SimpleNamespace 假 note 可能没有 media_url 字段
+    _media_url = getattr(note, "media_url", None)
+    media_hint = f"\n视频链接：{_media_url}" if _media_url else ""
+    staged.combined_text = (
+        f"标题：{note.title}\n正文：{note.content}{media_hint}\n" + "\n".join(ocr_texts)
+    )
     db.commit()
 
 
@@ -586,7 +713,11 @@ def ocr_note_images(images: list, settings, workers: int | None = None) -> list[
     """
     if not settings.ocr_enabled:
         return [{"text": "", "status": "disabled", "error": ""} for _ in images]
-    ocr = OCRService(PaddleOCREngine(settings), settings.ocr_min_confidence)
+    ocr = OCRService(
+        PaddleOCREngine(settings),
+        settings.ocr_min_confidence,
+        timeout_seconds=float(getattr(settings, "ocr_image_timeout_seconds", 120) or 0),
+    )
     return ocr.process_batch(
         images,
         workers=workers or settings.ocr_parallel_workers,

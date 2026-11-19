@@ -232,10 +232,10 @@ onMounted(load)
           </ElSelect>
         </ElFormItem>
         <ElFormItem label="最低点赞数">
-          <ElInputNumber v-model="form.min_likes" :min="0" :step="50" style="width: 100%" aria-label="最低点赞数" />
+          <ElInputNumber v-model="form.min_likes" :min="0" :max="5" :step="1" style="width: 100%" aria-label="最低点赞数" />
         </ElFormItem>
         <ElFormItem label="最低收藏数">
-          <ElInputNumber v-model="form.min_favorites" :min="0" :step="50" style="width: 100%" aria-label="最低收藏数" />
+          <ElInputNumber v-model="form.min_favorites" :min="0" :max="5" :step="1" style="width: 100%" aria-label="最低收藏数" />
         </ElFormItem>
       </ElForm>
       <template #footer>

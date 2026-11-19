@@ -22,6 +22,10 @@ dependencies = [
   "python-multipart>=0.0.9,<1",
   "sqlalchemy>=2.0,<3",
   "uvicorn[standard]>=0.34,<1",
+  # API-first 采集通道（2026-11-05 改造）：xhshow = 小红书 X-S 签名（MIT）；
+  # websocket-client = CDP Storage.getCookies 导出 HttpOnly cookie（api_credentials）
+  "xhshow>=0.2.0,<0.3",
+  "websocket-client>=1.8,<2",
 ]
 
 # v0.7.0 删除 [project.optional-dependencies].ocr —— paddleocr 直接进 dependencies。

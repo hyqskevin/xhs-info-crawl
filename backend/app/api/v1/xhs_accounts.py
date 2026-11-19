@@ -21,6 +21,7 @@ from app.services.audit import record_audit
 from app.services.crawler import AuthenticationRequired, VerificationRequired
 from app.services.opencli_adapter import OpenCLIAdapter
 from app.services.chrome_pool import ChromePool, ChromeLaunchError, get_global_chrome_pool
+from app.services.profile_probe import read_live_context_id
 from app.tasks.crawl.accounts import account_profile_alias
 
 logger = logging.getLogger(__name__)
@@ -100,6 +101,8 @@ class XhsAccountIn(BaseModel):
     platform_user_id: str | None = Field(default=None, max_length=64)
     enabled: bool = True
     priority: int = 0
+    # 2026-11-05 抖音扩充：账号所属平台（'xhs'|'douyin'）
+    platform: str = Field(default="xhs", pattern="^(xhs|douyin)$")
 
 
 class XhsAccountUpdateIn(BaseModel):
@@ -113,6 +116,8 @@ class XhsAccountUpdateIn(BaseModel):
     cdp_port: int | None = Field(default=None, ge=9223, le=9322)
     enabled: bool | None = None
     priority: int | None = None
+    # 2026-11-05 抖音扩充：切换账号所属平台
+    platform: str | None = Field(default=None, pattern="^(xhs|douyin)$")
 
 
 def _ensure_profile_free(db: Session, profile: str | None, exclude_id: int | None = None) -> None:
@@ -127,6 +132,40 @@ def _ensure_profile_free(db: Session, profile: str | None, exclude_id: int | Non
         raise HTTPException(409, f"profile '{profile}' 已绑定到账号 '{existing.name}'")
 
 
+def _account_cdp_endpoint(account: XhsAccount) -> str | None:
+    """该账号 Chrome 实例的 CDP 地址（未分配端口 → None）。"""
+    return f"http://127.0.0.1:{account.cdp_port}" if account.cdp_port is not None else None
+
+
+def _heal_profile_bindings(db, pairs: list[tuple[XhsAccount, str | None]]) -> None:
+    """按「实例实时 contextId」纠正账号的 profile 绑定（两阶段，规避 UNIQUE 约束）。
+
+    2026-11-10：``xhs_accounts.profile`` 上有 UNIQUE 索引。两个账号的 profile 被
+    **互换**时（账号1 要 dapsmxcw、账号2 要 u42bcdq6，但当前正好各占着对方的），
+    单条 UPDATE 会撞 ``UNIQUE constraint failed: xhs_accounts.profile``。
+
+    → 阶段① 把所有待纠正账号的 profile 置 NULL（腾出唯一键）
+    → 阶段② 再逐个写回正确值。
+
+    ``pairs`` = [(账号, 该账号应绑的 contextId), ...]；``None`` 表示**解绑**
+    （占用者真实身份未知时，先腾出唯一键，等它自己被探测时再纠正）。
+    异常不外抛（自愈失败不应阻断探测结果）。
+    """
+    if not pairs:
+        return
+    try:
+        for acc, _ctx in pairs:
+            acc.profile = None
+        db.commit()
+        for acc, ctx in pairs:
+            acc.profile = ctx
+            logger.info("profile 绑定已纠正：%s → %s", acc.name, ctx or "(解绑)")
+        db.commit()
+    except Exception as exc:  # noqa: BLE001 - 自愈失败不阻断
+        db.rollback()
+        logger.warning("profile 绑定纠正失败：%s", exc)
+
+
 def _dump(account: XhsAccount) -> dict[str, Any]:
     return {
         "id": account.id,
@@ -139,6 +178,7 @@ def _dump(account: XhsAccount) -> dict[str, Any]:
         "login_status": account.login_status,
         "enabled": account.enabled,
         "priority": account.priority,
+        "platform": getattr(account, "platform", "xhs"),
         "created_at": account.created_at,
         "updated_at": account.updated_at,
     }
@@ -174,6 +214,7 @@ def create_xhs_account(payload: XhsAccountIn, _: Admin, db: DB) -> dict:
         platform_user_id=payload.platform_user_id,
         enabled=payload.enabled,
         priority=payload.priority,
+        platform=payload.platform,
         # 仅启用账号分配端口（画布块1.9）：停用账号不占端口池，启用时再分配
         cdp_port=_next_available_cdp_port(db) if payload.enabled else None,
     )
@@ -198,6 +239,8 @@ def update_xhs_account(account_id: int, payload: XhsAccountUpdateIn, _: Admin, d
         _ensure_profile_free(db, account.profile, exclude_id=account.id)
     if payload.platform_user_id is not None:
         account.platform_user_id = payload.platform_user_id or None
+    if payload.platform is not None:
+        account.platform = payload.platform
     if payload.enabled is not None and payload.enabled != account.enabled:
         account.enabled = payload.enabled
         if payload.enabled:
@@ -292,6 +335,11 @@ def batch_delete_xhs_accounts(
     return BatchDeleteOut(deleted_count=len(rows))
 
 
+def _account_platform(account: XhsAccount) -> str:
+    """账号所属平台（2026-11-06 抖音扩充；历史行默认 xhs）。"""
+    return getattr(account, "platform", "xhs") or "xhs"
+
+
 @router.post("/{account_id}/check-login")
 def check_login(account_id: int, _: Admin, db: DB) -> dict:
     """检查指定账号的登录状态（2026-08-24 改用 profile_alias 走 opencli --profile 通道）。
@@ -356,11 +404,22 @@ def check_login(account_id: int, _: Admin, db: DB) -> dict:
         account.login_status = "logging_in"
         db.commit()
         db.refresh(account)
-        adapter = OpenCLIAdapter(
-            settings,
-            session=account.session_name,
-            profile_alias=profile_alias,
-        )
+        platform = _account_platform(account)
+        if platform == "douyin":
+            from app.services.douyin_adapter import DouyinAdapter
+
+            adapter = DouyinAdapter(
+                settings,
+                session=account.session_name,
+                cdp_endpoint=cdp_endpoint,
+                profile_alias=profile_alias,
+            )
+        else:
+            adapter = OpenCLIAdapter(
+                settings,
+                session=account.session_name,
+                profile_alias=profile_alias,
+            )
         raw = adapter.check_login(foreground=True, timeout=8)
         account.login_status = "logged_in"
         # check_login 现在返 {logged_in, uid, user_id, ...} —— user_id 由实现映射自 uid
@@ -433,9 +492,16 @@ def open_account_login_page(settings, db: Session, account: XhsAccount) -> dict[
     # 门闩（2026-09-12）：用 --profile 探测直到不再报 not connected，
     # 未连接超时 → 503 绝不发 open（封死静默回退默认 profile 路径）
     profile_alias = account_profile_alias(account)
-    if not wait_browser_session_ready(
+    # 门闩（2026-09-12）：用 --profile 探测直到不再报 not connected，
+    # 未连接超时 → 503 绝不发 open（封死静默回退默认 profile 路径）。
+    # ⚠️ 2026-11-06：API 优先模式下**不需要扩展**（API 只用 CDP 导 cookie），
+    # 且 CDP 直连导航登录页也不依赖扩展 → 扩展未就绪时不再阻断，
+    # 走下面的 CDP 直连路径即可完成扫码登录。
+    api_first = bool(getattr(settings, "api_first_enabled", False))
+    extension_ready = wait_browser_session_ready(
         settings, account.session_name, timeout_s=15.0, cdp_endpoint=cdp_endpoint, profile_alias=profile_alias
-    ):
+    )
+    if not extension_ready and not api_first:
         raise HTTPException(503, "浏览器扩展尚未连接 daemon，请稍后重试（Chrome 刚启动需要几秒完成扩展连接）")
     # 打开小红书登录页（在 Chrome 实例中打开，前台）
     # 路由（2026-09-12 收紧）：只走 CDP 直连。账号实例的 CDP 端口是确定性路由，
@@ -473,7 +539,12 @@ def open_account_login_page(settings, db: Session, account: XhsAccount) -> dict[
             with ws_client.connect(target["webSocketDebuggerUrl"], timeout=5) as ws:
                 ws.send(json.dumps({
                     "id": 1, "method": "Page.navigate",
-                    "params": {"url": settings.xhs_login_url}
+                    # 2026-11-06：按账号平台选登录页（抖音账号导航到 douyin.com）
+                    "params": {"url": (
+                        settings.douyin_login_url
+                        if (_account_platform(account) == "douyin")
+                        else settings.xhs_login_url
+                    )}
                 }))
                 ws.recv()
         # 2. 激活 tab（拉前台）
@@ -512,7 +583,163 @@ def open_login(account_id: int, _: Admin, db: DB) -> dict:
     if not account.enabled:
         raise HTTPException(409, "账号已停用，请先启用账号（启用时自动分配端口）")
     data = open_account_login_page(get_settings(), db, account)
+    # 抖音账号：登录页换抖音首页（open_account_login_page 内部按 platform 选 URL）
     return {"code": 200, "message": "success", "data": data}
+
+
+@router.get("/profile-probe/all")
+def profile_probe_all(_: Admin, db: DB) -> dict:
+    """一次性无副作用扫描**所有启用账号**的 Chrome profile 登录态。
+
+    2026-11-10（花卷需求）：仪表盘首页自动检测，不必去账号管理页手动点 CDP。
+    每个账号走纯 CDP 只读探测（不开页面/不新建 tab/不拉前台）。
+
+    返回 ``{accounts: [...], summary: {total, logged_in, not_logged, blank_tabs}}``。
+    """
+    from app.services.profile_probe import probe_profile_login
+
+    accounts = list(db.scalars(
+        select(XhsAccount).where(XhsAccount.enabled.is_(True)).order_by(XhsAccount.priority, XhsAccount.id)
+    ).all())
+    rows = []
+    # 待自愈的 (账号, 正确的 live contextId) 收集对，循环结束后统一落地
+    # （两阶段处理，避免 profile **互换**时撞 UNIQUE 约束）
+    heal_pairs: list[tuple[XhsAccount, str]] = []
+    for acc in accounts:
+        cdp_endpoint = (
+            f"http://127.0.0.1:{acc.cdp_port}" if acc.cdp_port is not None else None
+        )
+        result = probe_profile_login(cdp_endpoint)
+        result.update({
+            "account_id": acc.id,
+            "account_name": acc.name,
+            "session_name": acc.session_name,
+            "cdp_port": acc.cdp_port,
+            "db_login_status": acc.login_status,
+            # DB 里绑的 profile + 实例实时登记的真实 contextId（两者不一致 = 绑反了）
+            "bound_profile": acc.profile,
+        })
+        # 2026-11-10：读该实例实时登记的 contextId（权威），并在与 DB 绑定不一致时自动纠正。
+        # 避免 opencli alias 注册表过期导致「自动识别」把 profile 绑反。
+        try:
+            live_ctx = read_live_context_id(cdp_endpoint)
+        except Exception as exc:  # noqa: BLE001 - 探测失败不阻断
+            live_ctx = None
+            logger.info("live_context_id 读取失败（%s）：%s", acc.name, exc)
+        result["live_context_id"] = live_ctx
+        if live_ctx and acc.profile and live_ctx != acc.profile:
+            logger.info(
+                "profile 待自愈纠正：%s 的 profile %s → %s（按实例实时 contextId）",
+                acc.name, acc.profile, live_ctx,
+            )
+            heal_pairs.append((acc, live_ctx))
+            result["bound_profile"] = live_ctx
+        rows.append(result)
+        # 同步 DB 缓存（2026-11-10：uid 空串也算未回填）
+        uid = result.get("uid")
+        if (not uid) and result["logged_in"] and acc.cdp_port is not None:
+            try:
+                from app.services.opencli_adapter import OpenCLIAdapter
+                adapter = OpenCLIAdapter(
+                    get_settings(),
+                    session=acc.session_name,
+                    cdp_endpoint=f"http://127.0.0.1:{acc.cdp_port}",
+                )
+                uid = adapter.fetch_my_user_id()
+                result["uid"] = uid
+            except Exception as exc:  # noqa: BLE001
+                logger.info("profile-probe/all uid 兜底失败（%s）: %s", acc.name, exc)
+        if result["logged_in"]:
+            if acc.login_status != "logged_in":
+                acc.login_status = "logged_in"
+            if uid and not (acc.platform_user_id or "").strip():
+                acc.platform_user_id = str(uid)
+            db.commit()
+
+    # ── profile 自愈落地（两阶段，规避 UNIQUE 约束）────────────────────────
+    _heal_profile_bindings(db, heal_pairs)
+
+    summary = {
+        "total": len(rows),
+        "logged_in": sum(1 for r in rows if r["logged_in"]),
+        "not_logged": sum(1 for r in rows if not r["logged_in"]),
+        "blank_tabs": sum(int(r.get("blank_tabs") or 0) for r in rows),
+    }
+    return {"code": 200, "message": "success", "data": {"accounts": rows, "summary": summary}}
+
+
+@router.get("/{account_id}/profile-probe")
+def profile_probe(account_id: int, _: Admin, db: DB) -> dict:
+    """**无副作用**探测账号 Chrome profile 的登录态（2026-11-10 新增）。
+
+    与 ``check-login`` 的关键差异：
+    - ``check-login`` 走 ``adapter.check_login(foreground=True)`` → 拉前台窗口，
+      且 eval 在 about:blank 上失败时会 ``_open_page_and_wait()`` **再开一个新 tab**
+      （按 2026-09-04 设计「保留不关」）→ 每次探测都留下空白页，累积成 6-8 个。
+    - 本端点走**纯 CDP 只读**：``/json/list`` + ``Runtime.evaluate`` 读现有 tab 的
+      localStorage，**不开页面 / 不新建 tab / 不拉前台 / 不关 tab**。
+
+    用于仪表盘首页自动扫描（花卷 2026-11-10 需求：不必去账号管理页手动点 CDP）。
+
+    返回 ``{logged_in, reason, uid, tabs, blank_tabs, xiaohongshu_tabs, cdp_port}``。
+    """
+    from app.services.profile_probe import probe_profile_login
+
+    account = db.get(XhsAccount, account_id)
+    if account is None:
+        raise HTTPException(404, "账号不存在")
+    cdp_endpoint = (
+        f"http://127.0.0.1:{account.cdp_port}" if account.cdp_port is not None else None
+    )
+    result = probe_profile_login(cdp_endpoint)
+    result["cdp_port"] = account.cdp_port
+    result["account_name"] = account.name
+    result["session_name"] = account.session_name
+    # 2026-11-10：透出该实例**实时**登记的 contextId（权威），便于人工核对
+    # DB 里绑的 profile 是否与实际 Chrome 实例一致（曾发生绑反）。
+    result["live_context_id"] = read_live_context_id(cdp_endpoint)
+    # 同步 DB 缓存（不改变「未启动」语义）
+    # 2026-11-10：uid 回填条件放宽 —— platform_user_id 为空串也算未回填
+    # （此前 `not account.platform_user_id` 对空串为 True，但 probe 未拿到 uid 时
+    #   就永远不回填 → 配置中心「账号 id 没有自动识别」）。
+    # probe 拿不到 uid 时（SPA 未加载），走 opencli eval 兜底一次。
+    uid = result.get("uid")
+    if (not uid) and result["logged_in"] and account.cdp_port is not None:
+        try:
+            from app.services.opencli_adapter import OpenCLIAdapter
+            adapter = OpenCLIAdapter(
+                get_settings(),
+                session=account.session_name,
+                cdp_endpoint=f"http://127.0.0.1:{account.cdp_port}",
+            )
+            uid = adapter.fetch_my_user_id()
+        except Exception as exc:  # noqa: BLE001 - uid 兜底失败不影响探测
+            logger.info("profile-probe uid 兜底失败: %s", exc)
+    if result["logged_in"]:
+        if account.login_status != "logged_in":
+            account.login_status = "logged_in"
+        if uid and not (account.platform_user_id or "").strip():
+            account.platform_user_id = str(uid)
+        db.commit()
+    return {"code": 200, "message": "success", "data": result}
+
+
+@router.post("/{account_id}/profile-probe/cleanup")
+def profile_probe_cleanup(account_id: int, _: Admin, db: DB) -> dict:
+    """清理该账号 Chrome 实例里的 about:blank 垃圾页（只关空白页，不碰小红书页）。
+
+    2026-11-10：探测遗留的空白页会堆积（实测单实例 8 个 tab 里 6 个是空白），
+    既干扰 check_login 的 eval 命中，也让用户看到一堆无用窗口。
+    """
+    from app.services.profile_probe import close_blank_tabs
+
+    account = db.get(XhsAccount, account_id)
+    if account is None:
+        raise HTTPException(404, "账号不存在")
+    cdp_endpoint = (
+        f"http://127.0.0.1:{account.cdp_port}" if account.cdp_port is not None else None
+    )
+    return {"code": 200, "message": "success", "data": close_blank_tabs(cdp_endpoint)}
 
 
 @router.get("/{account_id}/extension-status")
@@ -559,19 +786,78 @@ def extension_status(account_id: int, _: Admin, db: DB) -> dict:
     if chrome_running:
         from app.services import profile_binding
         try:
-            if not account.profile:
-                # 只探一次不轮询（discover_timeout_s=0）：检测环境是同步端点，
-                # 等待扩展首次连接是 open-login 的职责
-                bound_ctx = profile_binding.ensure_profile_binding(
-                    get_settings(), account, discover_timeout_s=0
-                )
-                if bound_ctx:
-                    account.profile = bound_ctx
-                    db.commit()
-                    profile_alias = account_profile_alias(account)
             profiles = profile_binding.parse_profile_list(
                 profile_binding.list_opencli_profiles(get_settings())
             )
+            # 2026-11-10 修复「profile 没自动识别」：
+            # 按 alias==session_name 无条件解析该账号应绑定的 profile，
+            # 与 DB 现有值不一致则自动修正（容错：手动填错 / 改绑后未同步）。
+            # 这覆盖了两种场景：
+            #   - account.profile 为空 → 自动建档
+            #   - account.profile 已填但填反/填错 → 自动纠偏
+            #
+            # 2026-11-10 二次修复（用户指出绑反了 dapsmxcw/u42bcdq6）：
+            #   上面这条 alias 路径**不可信** —— opencli 的 alias 来自本地注册表
+            #   ~/.opencli/browser-profiles.json，是历史/手工写入的映射，可能与
+            #   实际运行的 Chrome 实例脱节（实测注册表里 dapsmxcw 顶着
+            #   xhs-account-2 别名，但它实际连的是 xhs-account-1 的实例）。
+            #   → 改成**优先读该 Chrome 实例里扩展登记的真实 contextId**
+            #     （chrome.storage.local 的 opencli_context_id_v1），这是权威来源。
+            resolved = None
+            _alias_resolved_ctx = None
+            live_ctx = read_live_context_id(_account_cdp_endpoint(account))
+            if live_ctx:
+                # 权威来源：实例实时登记的 contextId → 可**纠正**已有绑定
+                resolved = live_ctx
+            elif not account.profile:
+                # 实时读不到（Chrome 未运行/扩展未加载）且未绑定 → 回退 alias 解析，
+                # 但**只用于判断 connected**（别名 == session_name 的 context 就是它），
+                # 不写回 DB（alias 注册表可能过期，写错代价 > 收益）。
+                _alias_resolved_ctx = profile_binding.resolve_profile_by_session(
+                    profiles, account.session_name
+                )
+                if _alias_resolved_ctx:
+                    profile_connected = any(
+                        p.context_id == _alias_resolved_ctx and p.connected for p in profiles
+                    )
+            if resolved and resolved != account.profile:
+                logger.info(
+                    "profile 自动识别/修正：%s → %s（session=%s，live=%s）",
+                    account.profile, resolved, account.session_name, bool(live_ctx),
+                )
+                # 目标 profile 可能正被**另一个**账号占用（互换场景）→ 收集成对，
+                # 统一走两阶段纠正（先清空所有相关行，再写回），规避 UNIQUE 约束。
+                heal_pairs: list[tuple[XhsAccount, str]] = [(account, resolved)]
+                holder = db.scalar(
+                    select(XhsAccount).where(
+                        XhsAccount.profile == resolved, XhsAccount.id != account.id
+                    )
+                )
+                if holder is not None:
+                    logger.info(
+                        "profile %s 当前被账号 %s 占用（互换场景），一并纠正",
+                        resolved, holder.name,
+                    )
+                    holder_live = read_live_context_id(_account_cdp_endpoint(holder))
+                    if holder_live:
+                        heal_pairs.append((holder, holder_live))
+                    else:
+                        # 占用者的真实身份未知 → 先解绑，等它自己被探测时再纠正
+                        heal_pairs.append((holder, holder_live or None))
+                _heal_profile_bindings(db, heal_pairs)
+                profile_alias = account_profile_alias(account)
+            elif not account.profile:
+                # 回退到未命名候选（首次 open-login、profile 尚未 rename 的场景）。
+                # ⚠️ ensure_profile_binding 返回的可能是「按 alias 命中的已有 context」
+                #    ——那同样可能来自过期的 alias 注册表 → **不写 DB**，
+                #    只有真正「未命名候选被 rename 成 session_name」的结果才可信。
+                bound_ctx = profile_binding.ensure_profile_binding(
+                    get_settings(), account, discover_timeout_s=0
+                )
+                if bound_ctx and bound_ctx != _alias_resolved_ctx:
+                    account.profile = bound_ctx
+                    db.commit()
+                    profile_alias = account_profile_alias(account)
             profile_connected = any(
                 p.context_id == profile_alias or p.alias == profile_alias
                 for p in profiles

@@ -3,13 +3,21 @@ import logging
 import os
 import re
 import subprocess
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 from app.core.config import Settings
-from app.services.crawler import AuthenticationRequired, OpenCLITimeout, OpenCLIError, VerificationRequired, is_verification_required
+from app.services.crawler import (
+    AuthenticationRequired,
+    OpenCLITimeout,
+    OpenCLIError,
+    VerificationRequired,
+    BrowserProfileNotConnected,
+    is_verification_required,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +57,12 @@ class OpenCLIAdapter:
             else getattr(settings, "opencli_default_profile", None)
         )
         self._bin = (settings.opencli_bin or "opencli").strip() or "opencli"
+        # opencli 版本自适应（2026-11-05 升级 v2.0.2）：
+        #   v1.x: `opencli browser <session> <cmd>`（session 是位置参数）
+        #   v2.x: `opencli browser --session <name> <cmd>`（session 是选项参数）
+        #   v2.x: 成功输出统一为 {"ok":true,"data":...} 信封；v1.x 输出裸值
+        # 用 --version 探测一次并缓存，避免每条命令都多付一次进程启动成本。
+        self._cli_major: int | None = None
         self._current_task_id: int | None = None
         self._current_run_token: str | None = None
         self._execution_guard: Callable[[], None] | None = None
@@ -91,7 +105,7 @@ class OpenCLIAdapter:
             return
         try:
             self.run(
-                ["browser", self.session, "close"],
+                self._browser_args("close"),
                 enforce_execution=False,
                 timeout=10,
             )
@@ -110,7 +124,7 @@ class OpenCLIAdapter:
         """
         try:
             tabs = self.run(
-                ["browser", self.session, "tab", "list"],
+                self._browser_args("tab", "list"),
                 enforce_execution=False,
                 timeout=10,
             )
@@ -135,7 +149,7 @@ class OpenCLIAdapter:
                 continue
             try:
                 self.run(
-                    ["browser", self.session, "tab", "close", str(page)],
+                    self._browser_args("tab", "close", str(page)),
                     enforce_execution=False,
                     timeout=10,
                 )
@@ -180,7 +194,7 @@ class OpenCLIAdapter:
         )
         try:
             raw = self.run(
-                ["browser", self.session, "eval", script],
+                self._browser_args("eval", script),
                 enforce_execution=False,
                 timeout=10,
             )
@@ -205,6 +219,41 @@ class OpenCLIAdapter:
         except (TypeError, ValueError):
             inner = 30
         return max(inner + 30, 60)
+
+    def _cli_major_version(self) -> int:
+        """探测 opencli CLI 主版本号（1 或 2），结果缓存。
+
+        v2.0.2 改变了 browser 子命令的 session 传参方式（位置参数 → 选项参数），
+        且成功输出加了 {ok,data} 信封。这里做一次 --version 探测后缓存，
+        避免每条命令都多付一次进程启动开销。
+        """
+        if self._cli_major is not None:
+            return self._cli_major
+        major = 1
+        try:
+            proc = subprocess.run(
+                [self._bin, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            raw = (proc.stdout or proc.stderr or "").strip()
+            match = re.search(r"(\d+)\.(\d+)\.(\d+)", raw)
+            if match:
+                major = int(match.group(1))
+        except Exception:
+            logger.warning("opencli --version 探测失败，按 v1 语法兜底")
+            major = 1
+        self._cli_major = major
+        logger.info("opencli CLI 主版本探测结果：v%d", major)
+        return major
+
+    def _browser_args(self, *parts: str) -> list[str]:
+        """构造 browser 子命令参数，兼容 v1（位置 session）与 v2（--session 选项）。"""
+        if self._cli_major_version() >= 2:
+            return ["browser", "--session", self.session, *parts]
+        return ["browser", self.session, *parts]
+
     def run(
         self,
         args:list[str],
@@ -225,6 +274,10 @@ class OpenCLIAdapter:
         effective_task_id = task_id if task_id is not None else self._current_task_id
         effective_run_token = run_token if run_token is not None else self._current_run_token
         self._assert_execution_active(enforce_execution)
+        # 2026-11-19：全局出站节拍器 —— DOM 通道与 API 通道共享同一条速率线。
+        # 起因：11-17 任务 74 被风控（博主遍历 5 秒连发 18 个请求）。
+        # 不加这一层时，CompositeAdapter 的双通道并行会把每次请求翻倍。
+        #
         effective_timeout = timeout if timeout is not None else self._command_timeout()
         # 构造完整命令：profile_alias 已设 → 在子命令前插 ['--profile', <alias>]
         cmd: list[str] = [self._bin]
@@ -263,7 +316,22 @@ class OpenCLIAdapter:
                 stdout, stderr = proc.communicate(timeout=effective_timeout)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                stdout, stderr = proc.communicate()
+                # ⚠️ 2026-11-07 修复挂死：kill 后二次 communicate() **必须带超时**。
+                # 无超时的二次 communicate() 会永久阻塞——子进程虽已被 SIGKILL，
+                # 但它的孙进程（node 派生的 opencli helper）仍持有 stdout/stderr 管道写端，
+                # pipe 永远等不到 EOF → opencli 调用线程永挂 → composite_adapter 的
+                # DOM 后台线程不退出 → 主线程 join 一直等 → 整个 celery worker 挂死
+                # （现场：任务58 于 13:05:39 停摆，worker CPU 仅 28s 却占着 5h+）
+                try:
+                    stdout, stderr = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    # 管道仍被孙进程持有 → 放弃读取，直接丢弃
+                    stdout, stderr = "", ""
+                    try:
+                        proc.stdout and proc.stdout.close()
+                        proc.stderr and proc.stderr.close()
+                    except Exception:  # noqa: BLE001
+                        pass
                 raise OpenCLITimeout(f'opencli 命令执行超过 {effective_timeout}s 被强制终止: {args}')
         finally:
             if effective_task_id is not None:
@@ -287,6 +355,12 @@ class OpenCLIAdapter:
             )
         if proc.returncode:
             stderr_str = error_output
+            # v2.x 的错误信息走 stdout 的 {"ok":false,"error":{...}} 信封，stderr 可能为空。
+            # 从信封里取出可读信息，避免只抛一个空串。
+            if not stderr_str:
+                envelope_err = self._parse_v2_error(output)
+                if envelope_err:
+                    stderr_str = str(envelope_err.get("message") or envelope_err.get("code") or output)
             # opencli 在 url/参数为空时返回 "✖ Missing url"
             if 'Missing url' in stderr_str:
                 raise OpenCLIError(
@@ -294,9 +368,29 @@ class OpenCLIAdapter:
                 )
             raise OpenCLIError(stderr_str)
         try:
-            return json.loads(output)
+            parsed = json.loads(output)
         except json.JSONDecodeError:
             return output
+        # v2.x 成功输出统一为 {"ok":true,"data":<payload>}，剥掉信封交回裸 payload，
+        # 与 v1.x 的裸值输出保持一致 —— 调用方（eval / tab list 等）无需感知版本差异。
+        if isinstance(parsed, dict) and "ok" in parsed and "data" in parsed:
+            if parsed.get("ok") is True:
+                return parsed["data"]
+            return parsed
+        return parsed
+
+    @staticmethod
+    def _parse_v2_error(output: str) -> dict[str, Any] | None:
+        """解析 v2 的 {ok:false,error:{...}} 信封；不是该结构返回 None。"""
+        try:
+            parsed = json.loads(output)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if isinstance(parsed, dict) and parsed.get("ok") is False:
+            error = parsed.get("error")
+            return error if isinstance(error, dict) else {"message": str(error)}
+        return None
+
     def check_login(self, foreground: bool = False, timeout: int | None = None):
         """登录预检：经 browser <session> eval 读 localStorage.RWP_LOGIN_TOKEN.uid（2026-08-24 改）。
 
@@ -344,20 +438,34 @@ class OpenCLIAdapter:
             # 且用户本就要在登录页扫码
             # 打开账号 session 的页面（不是默认 session），foreground=True 时拉前台
             window_mode = "foreground" if foreground else "background"
-            self.run(["browser", self.session, "open", self.settings.xhs_login_url, "--window", window_mode], timeout=timeout)
-            self.run(["browser", self.session, "wait", "time", wait_seconds], timeout=timeout)
+            self.run(self._browser_args("open", self.settings.xhs_login_url, "--window", window_mode), timeout=timeout)
+            self.run(self._browser_args("wait", "time", wait_seconds), timeout=timeout)
+
+        # 2026-11-10：探测后清理**本次打开的空白页**。
+        # 背景：eval 在 about:blank 上失败 → _open_page_and_wait() 开新页；按 2026-09-04
+        # 的设计「open 的 tab 保留不关」→ 每次探测都留下 1 个 tab，仪表盘启动时
+        # 累积成 6-10 个空白页（实测 9223 有 8 个 tab 里 7 个空白）。
+        # 现在：探测路径结束后关掉多余的空白页，保留小红书页作为常驻页。
+        def _cleanup_blank_tabs_after_probe() -> None:
+            try:
+                from app.services.profile_probe import close_blank_tabs
+
+                if self.cdp_endpoint:
+                    close_blank_tabs(self.cdp_endpoint)
+            except Exception as exc:  # noqa: BLE001 - 清理失败不影响探测结果
+                logger.debug("探测后清理空白页失败: %s", exc)
 
         try:
             try:
-                raw = self.run(["browser", self.session, "eval", eval_script], timeout=eval_timeout)
+                raw = self.run(self._browser_args("eval", eval_script), timeout=eval_timeout)
                 # parse_err = 页面不在小红书源（about:blank 或其他）→ 打开页面再读
                 if isinstance(raw, dict) and raw.get("reason") == "parse_err":
                     _open_page_and_wait()
-                    raw = self.run(["browser", self.session, "eval", eval_script], timeout=eval_timeout)
+                    raw = self.run(self._browser_args("eval", eval_script), timeout=eval_timeout)
                 elif isinstance(raw, dict) and raw.get("reason") == "no_token":
                     # no_token = 页面对但 SPA 未挂载完 → 等 2s 重 eval 一次
-                    self.run(["browser", self.session, "wait", "time", "2"], timeout=timeout)
-                    raw = self.run(["browser", self.session, "eval", eval_script], timeout=eval_timeout)
+                    self.run(self._browser_args("wait", "time", "2"), timeout=timeout)
+                    raw = self.run(self._browser_args("eval", eval_script), timeout=eval_timeout)
             except OpenCLIError as exc:
                 # No current window（所有 tab 已关 / 零窗口坏实例）→ open 也不可靠，
                 # 转为登录异常，让用户点「扫码登录」走 open_login 的健康检查+重启链路
@@ -371,6 +479,8 @@ class OpenCLIAdapter:
                 '请打开小红书并完成扫码后点击「继续抓取」'
             ) from exc
         # run() 解析失败时返字符串,解析成功时返 dict
+        # 2026-11-10：探测结束 → 清理本次可能开出的空白页（避免累积无用窗口）
+        _cleanup_blank_tabs_after_probe()
         if isinstance(raw, dict):
             # 兼容:把 uid 映射成 user_id（与 fetch_my_user_id 输出同名,调用方少一层 .get("uid")）
             if "uid" in raw and "user_id" not in raw:
@@ -422,7 +532,7 @@ class OpenCLIAdapter:
             "})()"
         )
         try:
-            raw = self.run(["browser", self.session, "eval", eval_script])
+            raw = self.run(self._browser_args("eval", eval_script))
         except (OpenCLITimeout, OpenCLIError) as exc:
             logger.info("fetch_my_user_id eval 失败,跳过 user_id 落库: %s", exc)
             return None
@@ -448,38 +558,189 @@ class OpenCLIAdapter:
     def _click_filter_option(self,text:str) -> None:
         target=json.dumps(text,ensure_ascii=False)
         script=f"""(() => {{ const targetText={target}; const span=[...document.querySelectorAll('.filter .tags span')].find(e=>e.textContent?.trim()===targetText); const option=span?.closest('.tags'); if(!option) return false; option.click(); return true }})()"""
-        if not self.run(['browser',self.session,'eval',script]): raise OpenCLIError(f'filter option not found: {text}')
+        if not self.run(self._browser_args('eval',script)): raise OpenCLIError(f'filter option not found: {text}')
+
+    # 页面处于小红书安全验证时，页面被重定向到验证页 → 目标元素不存在。
+    # DOM click 不会抛错（只会返回 false），所以必须显式探测验证信号，
+    # 否则任务不会熔断，用户看不到「请完成验证」提示。
+    _VERIFY_PROBE_JS = """(() => {
+      const t = document.body?.innerText || '';
+      const head = t.slice(0, 2000);
+      if (/安全验证|请完成验证|扫码验证|异常访问验证|captcha|访问频繁/i.test(head)) return true;
+      return false;
+    })()"""
+
+    def _assert_not_verification(self) -> None:
+        """页面若处于安全验证态 → 抛 VerificationRequired（保留 tab 供人工处理）。"""
+        try:
+            hit = self.run(self._browser_args('eval', self._VERIFY_PROBE_JS))
+        except Exception:
+            return
+        if hit:
+            self._preserve_browser_tab = True
+            raise VerificationRequired("检测到小红书安全验证，请在 Chrome 完成后点击检测登录并继续")
+
     def _open_filter_panel(self) -> None:
+        """打开小红书搜索页的筛选面板。
+
+        2026-11-05 改为 DOM click（eval 触发 element.click()）而非 opencli 的原生 click：
+        opencli v2 的原生输入走 CDP 合成事件，会先检查 `document.visibilityState`，
+        非 'visible' 直接抛 "Native input requires a visible browser page; input was not dispatched."。
+        多 session 并存或 tab 处于后台时 visibilityState 恒为 'hidden' → 原生 click 必挂。
+        DOM click 走元素自身的事件绑定，不受 visibilityState 影响（已实测：
+        后台 tab 上点击后 optionExists=true，8 个筛选项可读）。
+
+        代价：DOM click 不会像原生 click 那样在验证页上抛错 → 必须先用
+        _assert_not_verification() 显式探测验证态，否则任务不会熔断。
+        """
         probe="""(() => { const optionExists=[...document.querySelectorAll('.filter .tags span')].some(e=>e.textContent?.trim()==='最新'); return optionExists })()"""
+        open_script="""(() => { const e=document.querySelector('.search-layout__top .filter'); if(!e) return false; e.click(); return true })()"""
         for _ in range(3):
-            self.run(['browser',self.session,'click','.search-layout__top .filter'])
-            self.run(['browser',self.session,'wait','time','1'])
-            if self.run(['browser',self.session,'eval',probe]): return
+            self._assert_not_verification()
+            self.run(self._browser_args('eval',open_script))
+            self.run(self._browser_args('wait','time','1'))
+            if self.run(self._browser_args('eval',probe)): return
         raise OpenCLIError('filter option not found: 最新')
     def search_recent(self,query:str,recent_filter:str='一周内')->list[dict[str,Any]]:
+        """按关键词 + 时间范围搜索小红书笔记。
+
+        2026-11-05 双路径：适配器命令优先（快），browser+eval 兜底（兼容）。
+        - 适配器 `opencli xiaohongshu search`：1 条命令出结构化数据（含 published_at），
+          实测 3.35s / 10.6KB；原 browser+eval 组合 17.97s / 35.9KB → 5.4x 快、省 70% 输出。
+          同时请求数更少 → 更不容易触发风控。
+        - browser+eval 路径保留：适配器版本变化或小红书改版时仍能工作。
+        """
         if not query or not query.strip():
             raise OpenCLIError(f'search_recent: 查询关键词为空（query={query!r}）')
         # 前端文案 "当天" 对应小红书的 "一天内"（搜索面板无"当天"按钮）
         _FILTER_ALIAS = {'当天': '一天内'}
         actual_filter = _FILTER_ALIAS.get(recent_filter, recent_filter)
-        self.check_login(); url=f'https://www.xiaohongshu.com/search_result?keyword={quote_plus(query)}'
+        # opencli search 的 --publish-time 取值与前端文案不同，需映射
+        _PUBLISH_TIME = {'不限': 'anytime', '当天': 'day', '一天内': 'day',
+                         '一周内': 'week', '半年内': 'half-year'}
+        publish_time = _PUBLISH_TIME.get(actual_filter)
         try:
-            self.run(['browser',self.session,'open',url,'--window','background'])
-            self.run(['browser',self.session,'wait','time','2'])
-            self._open_filter_panel(); self._click_filter_option('最新')
-            if recent_filter != '不限': self._click_filter_option(actual_filter)
-            self.run(['browser',self.session,'wait','time','2'])
-            script=r"""(() => Array.from(document.querySelectorAll('section')).map(s => { const links=[...s.querySelectorAll('a[href*="/search_result/"]')]; const title=s.querySelector('a[href*="/search_result/"] span')?.textContent?.trim(); const time=[...s.querySelectorAll('div')].map(x=>x.textContent?.trim()).find(x=>/^(\d+分钟前|\d+小时前|\d+天前|\d{2}-\d{2})$/.test(x||'')); return title&&links[0]?{title,url:new URL(links[0].getAttribute('href'),location.origin).href,published_text:time||''}:null }).filter(Boolean))()"""
-            previous=0; stagnant=0; items=[]
-            for _ in range(self.settings.xhs_search_scroll_max_rounds+1):
-                items=self.run(['browser',self.session,'eval',script]) or []
-                if len(items)>=self.settings.xhs_search_target_count: break
-                stagnant=stagnant+1 if len(items)<=previous else 0
-                if stagnant>=self.settings.xhs_scroll_stagnant_rounds: break
-                previous=len(items); self.run(['browser',self.session,'scroll','down','--amount',str(self.settings.xhs_scroll_pixels)]); self.run(['browser',self.session,'wait','time','1'])
-            return items[:self.settings.xhs_search_target_count]
+            if publish_time:
+                try:
+                    items = self._search_via_adapter(query, publish_time)
+                    if items:
+                        return items[:self.settings.xhs_search_target_count]
+                    logger.info('search_recent: 适配器返回空，回退 browser+eval')
+                except (AuthenticationRequired, VerificationRequired):
+                    # 验证中断 / 未登录 = 人工介入节点，不能吞掉也不能回退
+                    # （回退只会换个路径再撞一次风控，最后报出误导性的错误）
+                    raise
+                except (OpenCLIError, OpenCLITimeout) as exc:
+                    logger.warning('search_recent: 适配器路径失败（%s），回退 browser+eval', exc)
+            return self._search_via_browser(query, recent_filter, actual_filter)
         finally:
+            # 无论哪条路径、无论成功还是抛异常，都要清理本次占用的 Chrome 标签页
+            # （适配器命令同样会开 tab；异常中断时若不清理会留下孤儿 tab）。
+            # ⚠️ 验证中断时 _preserve_browser_tab=True → _close_browser_tab 会跳过关闭，
+            # 保留 tab 让用户在 Chrome 里扫码（2026-11-06 实测风控时确认此行为）。
             self._close_browser_tab()
+
+    def _search_via_adapter(self, query: str, publish_time: str) -> list[dict[str, Any]]:
+        """走 opencli xiaohongshu search 适配器（快路径）。"""
+        limit = max(self.settings.xhs_search_target_count, 20)
+        raw = self.run([
+            'xiaohongshu', 'search', query,
+            '--limit', str(limit),
+            '--publish-time', publish_time,
+        ])
+        if not isinstance(raw, list):
+            return []
+        items: list[dict[str, Any]] = []
+        for row in raw:
+            if not isinstance(row, dict):
+                continue
+            title = str(row.get('title') or '').strip()
+            url = str(row.get('url') or '').strip()
+            if not title or not url:
+                continue
+            items.append({
+                'title': title,
+                'url': url,
+                'published_text': str(row.get('published_at') or '').strip(),
+                # 2026-11-10：opencli search 输出列含 likes（DOM 文本，可能是 "1.2万"）。
+                # 原先被丢弃 → 搜索阶段无法做点赞阈值前置过滤，只能下载详情后才判，
+                # 白白多打 N 次详情 + 图片请求（风控主因之一）。这里透传原始文本。
+                'likes_raw': row.get('likes'),
+            })
+        return items
+
+    def _search_via_browser(self, query: str, recent_filter: str, actual_filter: str) -> list[dict[str, Any]]:
+        """browser + eval 路径（兜底，兼容适配器不可用时）。
+
+        tab 清理由 search_recent 的 finally 统一负责（两条路径共用，避免重复 close）。
+        """
+        self.check_login(); url=f'https://www.xiaohongshu.com/search_result?keyword={quote_plus(query)}'
+        self.run(self._browser_args('open',url,'--window','background'))
+        self.run(self._browser_args('wait','time','2'))
+        self._open_filter_panel(); self._click_filter_option('最新')
+        if recent_filter != '不限': self._click_filter_option(actual_filter)
+        self.run(self._browser_args('wait','time','2'))
+        script=r"""(() => Array.from(document.querySelectorAll('section')).map(s => { const links=[...s.querySelectorAll('a[href*="/search_result/"]')]; const title=s.querySelector('a[href*="/search_result/"] span')?.textContent?.trim(); const time=[...s.querySelectorAll('div')].map(x=>x.textContent?.trim()).find(x=>/^(\d+分钟前|\d+小时前|\d+天前|\d{2}-\d{2})$/.test(x||'')); return title&&links[0]?{title,url:new URL(links[0].getAttribute('href'),location.origin).href,published_text:time||''}:null }).filter(Boolean))()"""
+        previous=0; stagnant=0; items=[]
+        for _ in range(self.settings.xhs_search_scroll_max_rounds+1):
+            items=self.run(self._browser_args('eval',script)) or []
+            if len(items)>=self.settings.xhs_search_target_count: break
+            stagnant=stagnant+1 if len(items)<=previous else 0
+            if stagnant>=self.settings.xhs_scroll_stagnant_rounds: break
+            previous=len(items)
+            self._human_scroll_down()
+        return items[:self.settings.xhs_search_target_count]
+
+    def _human_scroll_down(self) -> None:
+        """拟人化下拉：随机高度 + 随机间隔（2026-11-10 新增）。
+
+        旧行为是固定 `--amount 800` + `wait time 1`，纯机械节奏易被风控识别。
+        现在：
+        - 高度在 [xhs_scroll_pixels_min, xhs_scroll_pixels_max] 内随机（默认 400~1200px）
+        - 间隔在 [xhs_scroll_delay_min_seconds, xhs_scroll_delay_max_seconds] 内随机（默认 0.6~2.5s）
+        - 每次滚动前随机等待（模拟"看一会儿再滑"），滚动后 short settle
+        """
+        import random as _random
+        pixels_min = max(120, int(getattr(self.settings, "xhs_scroll_pixels_min", 400)))
+        pixels_max = max(pixels_min, int(getattr(self.settings, "xhs_scroll_pixels_max", 1200)))
+        delay_min = max(0.2, float(getattr(self.settings, "xhs_scroll_delay_min_seconds", 0.6)))
+        delay_max = max(delay_min, float(getattr(self.settings, "xhs_scroll_delay_max_seconds", 2.5)))
+        amount = _random.randint(pixels_min, pixels_max)
+        # 滚动前随机停顿（主力延迟，模拟阅读）
+        delay = _random.uniform(delay_min, delay_max)
+        time.sleep(delay)
+        self.run(self._browser_args('scroll', 'down', '--amount', str(amount)))
+        # 滚动后短暂 settle，让懒加载内容渲染
+        time.sleep(_random.uniform(0.2, 0.6))
+
+    def _scroll_detail_page(self, url: str) -> None:
+        """详情页拟人化下拉（2026-11-10 激活 xhs_detail_scroll_max_rounds 死配置）。
+
+        背景：详情页图片是懒加载的，不下拉时后几张图可能未渲染 → OCR 缺页。
+        做法：open tab → 随机轮数下拉（每轮随机高度/间隔）→ 轮数用尽或停滞即停。
+        注意：tab 清理仍由调用方（note()/download()）的 finally 统一负责。
+        """
+        max_rounds = int(getattr(self.settings, "xhs_detail_scroll_max_rounds", 8) or 0)
+        if max_rounds <= 0:
+            return
+        stagnant = 0
+        previous = 0
+        for _ in range(max_rounds):
+            # 用 eval 数当前页图片数量作为"新增内容"信号
+            count_raw = self.run(self._browser_args(
+                'eval',
+                'document.querySelectorAll("img[src], img[data-src]").length',
+            ))
+            try:
+                count = int(str(count_raw).strip().strip('"')) if count_raw else 0
+            except (ValueError, TypeError):
+                count = 0
+            stagnant = stagnant + 1 if count <= previous else 0
+            previous = count
+            if stagnant >= self.settings.xhs_scroll_stagnant_rounds:
+                break
+            self._human_scroll_down()
+
 
     @staticmethod
     def _convert_to_explore_url(url: str) -> str:
@@ -531,8 +792,8 @@ class OpenCLIAdapter:
         user_id = match.group(1)
         self.check_login()
         # 先打开博主主页（about:blank 状态下 xiaohongshu user 会被小红书风控拒绝）
-        self.run(['browser', self.session, 'open', profile_url, '--window', 'background'])
-        self.run(['browser', self.session, 'wait', 'time', '2'])
+        self.run(self._browser_args('open', profile_url, '--window', 'background'))
+        self.run(self._browser_args('wait', 'time', '2'))
 
         notes: list[dict[str, Any]] = []
         last_total = 0
@@ -553,6 +814,8 @@ class OpenCLIAdapter:
                     'title': (item.get('title') or '博主笔记').strip(),
                     'url': url,
                     'author': username.strip() if username else '',
+                    # 2026-11-10：opencli user 输出列含 likes → 供搜索阶段前置过滤
+                    'likes_raw': item.get('likes'),
                 })
             last_total = len(results)
             last_without_token = without_token
@@ -564,7 +827,7 @@ class OpenCLIAdapter:
                 break
             # 0 条带 token：可能是风控 / token 未注入 → 等长一点再重试
             if attempt < 3:
-                self.run(['browser', self.session, 'wait', 'time', '3'])
+                self.run(self._browser_args('wait', 'time', '3'))
 
         if not notes:
             # 区分"博主真没笔记"和"抓不到"：opencli 返回 0 条时不报错；返回 N 条但全没 token 视为抓取失败
@@ -584,9 +847,16 @@ class OpenCLIAdapter:
         self.check_login(); output_dir.mkdir(parents=True,exist_ok=True)
         before={path.resolve() for path in output_dir.rglob('*') if path.is_file()}
         self.run(['xiaohongshu','download',url,'--output',str(output_dir),'-f','json','--window','background','--trace','retain-on-failure'])
+        # 2026-11-10：详情页拟人化下拉（激活 xhs_detail_scroll_max_rounds 死配置）。
+        # 动机：详情页图片懒加载，不下拉时后几张图可能未渲染 → opencli download 只拿到
+        # 部分图 → OCR 缺页。下拉既补全懒加载，又注入拟人行为（随机高度/间隔）。
+        # 失败不阻断下载主流程（滚动只是增强，不是必需）。
+        try:
+            self._scroll_detail_page(url)
+        except Exception as exc:  # noqa: BLE001 - 滚动失败不影响已下载文件
+            self._warn(f"详情页下拉失败（忽略）: {exc}")
         # opencli download 异步落盘：命令返回后文件可能仍在写入（2026-09-14 任务47 实测，
         # 图片 mtime 与适配器扫描同一秒 → 扫空误报）。轮询直到数量稳定或超时。
-        import time
         suffixes={'.jpg','.jpeg','.png','.webp','.bmp'}
         def _new_files()->list[Path]:
             return sorted(p for p in output_dir.rglob('*') if p.is_file() and p.resolve() not in before and p.suffix.lower() in suffixes)

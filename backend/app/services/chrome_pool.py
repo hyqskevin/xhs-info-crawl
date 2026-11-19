@@ -151,6 +151,7 @@ class ChromePool:
         preferred_port：账号 DB 记录的 cdp_port。空闲时优先使用（账号固定端口，
         避免 acquire 新分配端口写回 DB 时撞其他账号的 cdp_port UNIQUE 约束）。
         """
+        self._refresh_extension_path()
         if session_name in self._instances:
             inst = self._instances[session_name]
             # adopted 实例（process=None，非本进程启动）的 alive() 永远 True，
@@ -160,11 +161,32 @@ class ChromePool:
             if inst.process is None:
                 from app.services.opencli_extension import cdp_version_ok
                 if cdp_version_ok(inst.port):
-                    return inst
+                    # 2026-11-07：CDP 活着但缺 Browser Bridge 扩展的实例也必须重建。
+                    # 现场：池在扩展缓存目录生成前就初始化（resolve_extension_dir 返回 None），
+                    # _launch 走了 --headless=new 分支 → 实例永久无扩展 → opencli 无法驱动它。
+                    # 之后即使扩展缓存补齐，实例已被 adopt 复用、永不重启。
+                    if self._extension_path is not None and not self._instance_has_extension(inst):
+                        logger.warning(
+                            "Chrome 实例 %s（端口 %s）缺少 Browser Bridge 扩展，"
+                            "重建以加载扩展（--load-extension）",
+                            session_name, inst.port,
+                        )
+                        self._instances.pop(session_name, None)
+                    else:
+                        return inst
                 # 死实例：移除记录，走下面重新启动
                 self._instances.pop(session_name, None)
             elif inst.alive():
-                return inst
+                # 同上：自己启动的实例也要校验扩展（启动时扩展路径为 None 的情况）
+                if self._extension_path is not None and not self._instance_has_extension(inst):
+                    logger.warning(
+                        "Chrome 实例 %s（端口 %s）缺少 Browser Bridge 扩展，重建以加载扩展",
+                        session_name, inst.port,
+                    )
+                    self._safe_kill(inst.process)
+                    self._instances.pop(session_name, None)
+                else:
+                    return inst
             else:
                 # 已死：清理 + 重新启动
                 self._safe_kill(inst.process)
@@ -178,6 +200,14 @@ class ChromePool:
                     f"chrome 二进制不存在：{self._chrome_bin!r}"
                     "（请确认 Chrome 已安装或更新 Settings.chrome_bin）"
                 )
+
+        # 2026-11-07 回退：曾尝试用 Chrome for Testing 加载 Browser Bridge 扩展
+        # （正式版 Chrome 137+ 禁用了命令行加载扩展），但 CfT 与正式版 Chrome 是
+        # 不同签名的二进制：
+        #   1. cookie 加密密钥按应用签名绑定 → CfT 解不开正式版写入的 cookie → 账号变未登录
+        #   2. 扩展注册在 Secure Preferences，带签名校验 → CfT 判定扩展被篡改 → 禁用
+        # 实测 CfT 能加载扩展，但账号全部掉登录态 + 扩展被禁，得不偿失。
+        # 保持用正式版 Chrome（登录态与扩展都在），扩展加载问题另行处理。
 
         port = self._allocate_port(preferred_port)
         user_data_dir = self._base_user_data_dir / session_name
@@ -193,6 +223,40 @@ class ChromePool:
         self._instances[session_name] = instance
         self._wait_cdp_ready(instance)
         return instance
+
+    def _instance_has_extension(self, instance: ChromeInstance) -> bool:
+        """实例是否加载了 Browser Bridge 扩展。
+
+        2026-11-07 新增：实例可能被「扩展路径尚未就绪」的时期启动过（--headless=new 无扩展），
+        这类实例 opencli 完全无法驱动（Browser Bridge 扩展是 opencli 与该 Chrome 的唯一通道）。
+        用 CDP /json/list 探测 chrome-extension:// 条目来判断。
+        """
+        from app.services.opencli_extension import cdp_has_extension
+        try:
+            return cdp_has_extension(instance.port)
+        except Exception:
+            return False
+
+    def _refresh_extension_path(self) -> None:
+        """acquire 前重解析扩展目录（2026-11-07）。
+
+        背景：ChromePool 是懒初始化单例，构造那一刻若扩展缓存目录尚未生成
+        （resolve_extension_dir → None），_launch 会走 --headless=new 分支，
+        之后扩展即便补齐，池也不会重新解析 → 永久无扩展实例。
+        这里每次 acquire 前重解析一次，成本极低（一次目录 glob）。
+        """
+        if self._extension_path is not None:
+            return
+        try:
+            from app.core.config import get_settings
+            from app.services.opencli_extension import resolve_extension_dir
+            resolved = resolve_extension_dir(get_settings())
+        except Exception as exc:
+            logger.debug("重解析 opencli 扩展目录失败：%s", exc)
+            return
+        if resolved is not None:
+            logger.info("opencli 扩展目录已就绪（%s），后续新实例将带 --load-extension", resolved)
+            self._extension_path = Path(resolved)
 
     def _allocate_port(self, preferred_port: int | None = None) -> int:
         """按顺序扫描分配一个实际空闲的 CDP 端口（跨进程安全）。
@@ -238,20 +302,25 @@ class ChromePool:
         return self._instances.get(session_name)
 
     def _launch(self, port: int, user_data_dir: Path) -> subprocess.Popen:
+        """启动 Chrome 实例。
+
+        2026-11-07 关键修正：**不再用 --load-extension 加载 Browser Bridge 扩展**。
+
+        背景：
+        - Chrome 137+ 正式版已禁用命令行加载未打包扩展（--load-extension /
+          --disable-extensions-except 均失效，/json/list 里只剩内置组件扩展）
+        - 改用 Chrome for Testing 虽能加载，但 CfT 与正式版签名不同 →
+          cookie 加密密钥解不开（账号掉登录态）+ Secure Preferences 签名校验失败（扩展被禁）
+
+        正解：**把扩展装进 profile 的 Default/Extensions/ 目录，Chrome 启动时自动加载**。
+        实测（正式版 Chrome 156 + 项目内 data/chrome-pool/xhs-account-2）：
+        /json/list 里稳定出现 chrome-extension://ildkmabpimmkaediidaifkhjpohdnifk/dist/background.js。
+        """
         cmd = [
             self._chrome_bin,
-            # 新 headless 模式(Chrome 109+);不是 --headless=old,也不是 --headless=new=new typo。
-            # 关联 spec: docs/superpowers/specs/2026-08-23-audit-fixes-batch-design.md §3.7
-            #
-            # 配置了 opencli Browser Bridge 扩展时不用 headless：扩展需要真实窗口
-            # 连接 opencli daemon 才能形成独立 profile（多账号 localStorage 隔离）。
+            # 不用 headless：Browser Bridge 扩展需要真实窗口连接 opencli daemon
+            # 才能形成独立 profile（多账号 localStorage 隔离）。
             # 关联 spec: docs/superpowers/specs/2026-09-02-chrome-pool-load-extension-design.md
-        ]
-        if self._extension_path is not None:
-            cmd.append(f"--load-extension={self._extension_path}")
-        else:
-            cmd.append("--headless=new")
-        cmd += [
             "--no-sandbox",
             "--disable-gpu",
             f"--remote-debugging-port={port}",

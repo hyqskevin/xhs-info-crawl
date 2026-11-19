@@ -35,6 +35,9 @@ class ScheduleIn(BaseModel):
     keyword_group_ids: list[int] = Field(default_factory=list)
     blogger_group_ids: list[int] = Field(default_factory=list)
     recent_filter: RecentFilter | None = None
+    # 任务级最低点赞/收藏阈值（0 = 不限，沿用组配置）
+    min_likes: int = Field(default=0, ge=0, le=5, description="最低点赞数；0=不限（沿用组配置）；上限 5")
+    min_favorites: int = Field(default=0, ge=0, le=5, description="最低收藏数；0=不限（沿用组配置）；上限 5")
     enabled: bool = True
     # 跨运行失败熔断（spec: 2026-08-19-schedule-circuit-breaker-retry-design.md）
     consecutive_fail_limit: int | None = Field(default=None, ge=1, description="连续失败熔断阈值；null=跟随全局")
@@ -101,6 +104,8 @@ def _dump(db: Session, schedule: ScheduledCrawl, with_last_task: bool = False) -
         "keyword_group_ids": schedule.keyword_group_ids or [],
         "blogger_group_ids": schedule.blogger_group_ids or [],
         "recent_filter": schedule.recent_filter,
+        "min_likes": schedule.min_likes or 0,
+        "min_favorites": schedule.min_favorites or 0,
         "consecutive_fail_limit": schedule.consecutive_fail_limit,
         "retry_interval_minutes": schedule.retry_interval_minutes,
         "consecutive_failures": schedule.consecutive_failures or 0,
@@ -143,6 +148,8 @@ def create_schedule(payload: ScheduleIn, _: Admin, db: DB) -> dict:
         keyword_group_ids=list(dict.fromkeys(payload.keyword_group_ids)),
         blogger_group_ids=list(dict.fromkeys(payload.blogger_group_ids)),
         recent_filter=payload.recent_filter,
+        min_likes=payload.min_likes,
+        min_favorites=payload.min_favorites,
         consecutive_fail_limit=payload.consecutive_fail_limit,
         retry_interval_minutes=payload.retry_interval_minutes,
     )
@@ -167,6 +174,8 @@ def update_schedule(schedule_id: int, payload: ScheduleIn, _: Admin, db: DB) -> 
     schedule.keyword_group_ids = list(dict.fromkeys(payload.keyword_group_ids))
     schedule.blogger_group_ids = list(dict.fromkeys(payload.blogger_group_ids))
     schedule.recent_filter = payload.recent_filter
+    schedule.min_likes = payload.min_likes
+    schedule.min_favorites = payload.min_favorites
     schedule.consecutive_fail_limit = payload.consecutive_fail_limit
     schedule.retry_interval_minutes = payload.retry_interval_minutes
     db.commit()

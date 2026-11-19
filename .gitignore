@@ -78,3 +78,11 @@ scripts/_shot_smoke.mjs
 
 # IDE 状态目录
 .qoder/
+
+# .env 备份(含 LLM API Key 等敏感信息),只在本地回滚用,绝不入库
+.env.bak*
+backend/.env.bak*
+
+# 第三方浏览器扩展副本(opencli Browser Bridge),42M 二进制产物,
+# 运行时由 opencli_extension.py 自行下载到 DATA_DIR/opencli-extension/
+vendor/

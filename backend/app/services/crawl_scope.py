@@ -207,9 +207,31 @@ def _resolve_max_engagement(
 def resolve_crawl_scope(db: Session, city: City | None, task_params: dict) -> CrawlScope:
     kg_ids = list(task_params.get("keyword_group_ids") or [])
     bg_ids = list(task_params.get("blogger_group_ids") or [])
+    # 2026-11-10：任务级阈值与组阈值并存 → 取更严格者（max）。
+    # 任务级阈值来自定时任务配置（scheduled_crawls.min_likes / min_favorites）；
+    # 0 = 不限 → 不会抬高组阈值。
+    task_min_likes = _coerce_threshold(task_params.get("min_likes"))
+    task_min_favorites = _coerce_threshold(task_params.get("min_favorites"))
     return CrawlScope(
         keywords=resolve_effective_keywords(db, city, task_params),
         bloggers=resolve_effective_bloggers(db, city, task_params),
-        min_likes=_resolve_max_engagement(db, "min_likes", kg_ids, bg_ids),
-        min_favorites=_resolve_max_engagement(db, "min_favorites", kg_ids, bg_ids),
+        min_likes=max(
+            _resolve_max_engagement(db, "min_likes", kg_ids, bg_ids),
+            task_min_likes,
+        ),
+        min_favorites=max(
+            _resolve_max_engagement(db, "min_favorites", kg_ids, bg_ids),
+            task_min_favorites,
+        ),
     )
+
+
+def _coerce_threshold(value) -> int:
+    """任务参数里的阈值 → 非负 int；脏值一律当 0（不限）。"""
+    if value is None:
+        return 0
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return n if n > 0 else 0

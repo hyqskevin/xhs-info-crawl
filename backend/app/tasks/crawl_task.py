@@ -36,6 +36,8 @@ from app.core.database import SessionLocal  # noqa: F401  (re-exported for tests
 from app.services.extraction import extract_activities  # noqa: F401  (re-exported for tests)
 from app.services.minimax import MiniMaxClient  # noqa: F401  (re-exported for tests)
 from app.services.ocr import OCRService  # noqa: F401  (re-exported for tests)
+from app.services.composite_adapter import make_composite_adapter
+from app.services import profile_binding
 from app.services.opencli_adapter import OpenCLIAdapter  # noqa: F401  (re-exported for tests)
 from app.services.paddleocr_adapter import PaddleOCREngine  # noqa: F401  (re-exported for tests)
 from app.services.pipeline import deduplicate_results, title_matches_keywords  # noqa: F401
@@ -77,8 +79,10 @@ from app.tasks.crawl.search import (  # noqa: F401
     _collect_cities_from_groups,
     _collect_crawl_results,
     _expand_blogger_groups,
+    resume_search_results,
     throttled_search,
 )
+from app.tasks.crawl.account_failover import AccountFailoverProxy
 
 # Celery 实例
 from app.tasks.celery_app import celery_app
@@ -90,13 +94,44 @@ from app.services.crawler import AuthenticationRequired, CrawlHalted, Verificati
 from app.services.schedule_service import record_schedule_failure, record_schedule_success
 from app.services.adapter_failover import AdapterAllFailed, run_with_adapter_failover
 from app.services.chrome_pool import ChromeLaunchError
+from app.services.engagement_filter import passes_min_engagement
 from app.services.note_identity import extract_platform_note_id
 from app.services.pipeline import run_stage
+from app.services.rate_backoff import build_backoff
 from app.services.search_rate_limit import SearchRateLimiter
 from app.services.opencli_failover import AllAccountsFailed, run_with_failover  # noqa: F401  (TODO#52 导入占位，供外部 monkeypatch/测试引用)
+from app.services.xhs_api_client import XhsAccountRateLimited
 
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_profile_alias(account, alias: str | None) -> str | None:
+    """该账号注入 opencli ``--profile`` 的安全值。
+
+    2026-11-10 根因修复（用户实测「定时任务打开了我日常用的默认 Chrome」）：
+
+    opencli 的**默认 profile**（``defaultContextId``，通常是用户日常那个 Chrome）
+    绝不能被账号绑定 —— 绑上去会 ① 串号（多个账号共用一个 profile）
+    ② opencli 在 CDP 不可达时**静默回退**到默认 profile
+    （实测：账号绑 jjm94buu + 全局死端点 ``OPENCLI_CDP_ENDPOINT=9222``
+    → 每次任务都把用户日常 Chrome 拉起来）。
+
+    → 绑在默认 profile 上时返回 ``None``，让适配器改走 ``cdp_endpoint`` 直连
+      ChromePool 里该账号**专属**的 Chrome 实例（已验证带登录态）。
+
+    ⚠️ 判据只能是「绑定的 profile 是不是默认 profile」，**不能**用
+       「chrome_pool 是否为 None」—— chrome_pool 只要有任一账号配了 cdp_port
+       就是非 None，而每个账号应按**自己**的绑定来决定。
+    """
+    if alias and alias == profile_binding.opencli_default_profile():
+        logger.warning(
+            "账号 %r 绑的是 opencli 默认 profile（%s）→ 不注入 --profile，"
+            "改走 CDP 直连（避免静默回退到用户日常 Chrome）",
+            getattr(account, "name", "?"), alias,
+        )
+        return None
+    return alias
 
 
 def _passes_min_engagement(
@@ -105,17 +140,12 @@ def _passes_min_engagement(
     min_likes: int,
     min_favorites: int,
 ) -> bool:
-    """min engagement 过滤判定。
+    """min engagement 过滤判定（转发到单一事实源 services/engagement_filter）。
 
-    - 任一阈值 > 0 且对应字段非 None 且小于阈值 → 不通过（应跳过）。
-    - 阈值 = 0：该维度不参与判定。
-    - 字段为 None：视为未知放行（不阻断入库，避免抓取失败被误杀）。
+    2026-11-10：判定逻辑抽到 services/engagement_filter.py，供
+    tasks/crawl/notes.py 的前置过滤与此处共用，避免两处口径漂移。
     """
-    if min_likes > 0 and note_like is not None and note_like < min_likes:
-        return False
-    if min_favorites > 0 and note_collect is not None and note_collect < min_favorites:
-        return False
-    return True
+    return passes_min_engagement(note_like, note_collect, min_likes, min_favorites)
 
 
 # ============================================================
@@ -152,6 +182,51 @@ def _find_latest_paused_for_schedule(db, schedule_id: int) -> CrawlTask | None:
     )
 
 
+@celery_app.task(name="app.tasks.crawl_task.recover_orphan_tasks")
+def recover_orphan_tasks(timeout_seconds: float | None = None) -> int:
+    """每 60s 由 beat 触发（**worker 进程内**）：捡起被标记的孤儿任务续跑。
+
+    为什么恢复动作必须在 worker 进程内做（2026-11-12 实测）：
+        filesystem broker 下，从**其他进程**（如 API 进程）投递的消息会被 worker
+        消费掉却**不执行**——消息文件 250ms 内从队列消失，worker 日志里没有对应的
+        "received" 记录；同一时刻 beat 投递的任务却 100% 正常执行。
+        → 跨进程投递不可靠，续跑动作必须由 worker 自己发起。
+
+    流程：
+        1. API 进程的 watchdog 把孤儿任务置 PENDING 并打 ``orphan_pending_resume`` 标记；
+        2. 本任务（worker 内）扫描带该标记的 PENDING 任务，同步执行 ``run_crawl.apply``；
+        3. run_token 不变 → 断点续跑复用已下载笔记，不重复下载。
+
+    返回本次续跑的任务数（便于 beat 日志观测）。
+    """
+    from app.services.orphan_watchdog import (
+        clear_pending_resume_flag,
+        find_pending_resume_tasks,
+    )
+
+    settings = get_settings()
+    if timeout_seconds is None:
+        timeout_seconds = settings.orphan_task_timeout_seconds
+
+    pending = find_pending_resume_tasks()
+    if not pending:
+        return 0
+
+    from app.tasks.crawl_task import run_crawl as _run_crawl
+
+    resumed = 0
+    for task_id, run_token in pending:
+        try:
+            # 先清标记再执行：避免执行期间被下一轮重复捞起
+            clear_pending_resume_flag(task_id)
+            _run_crawl.apply(args=(task_id, run_token))
+            resumed += 1
+            logger.info("recover_orphan_tasks: task id=%s 已续跑", task_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("recover_orphan_tasks: task id=%s 续跑失败: %s", task_id, exc)
+    return resumed
+
+
 @celery_app.task(name="app.tasks.crawl_task.recover_stuck_stop_requests")
 def recover_stuck_stop_requests() -> int:
     """每 60s 由 beat 触发：强制落 STOPPED 给卡在 STOP_REQUESTED > STUCK_THRESHOLD_SECONDS 的 task。
@@ -164,6 +239,28 @@ def recover_stuck_stop_requests() -> int:
     - 返回恢复的 task 数（便于 beat 日志观测）。
     """
     from app.services.stop_recovery import recover_stuck_stop_requests as _recover
+
+    return _recover()
+
+
+@celery_app.task(name="app.tasks.crawl_task.recover_stale_paused_tasks")
+def recover_stale_paused_tasks() -> int:
+    """每 10 分钟由 beat 触发：把停滞超时的 PAUSED 任务置 FAILED，释放调度槽位。
+
+    2026-11-10 新增（真实故障修复）：
+    ``crawl_tasks`` 上有 partial unique index ``ux_crawl_tasks_active_per_schedule``，
+    把 ``status IN ('PENDING','RUNNING','STOP_REQUESTED','PAUSED')`` 的定时任务
+    按 schedule_id 唯一化。PAUSED 语义是「等用户扫码」，若用户一直没点
+    「继续抓取」，该任务会**永久占着槽位**，导致该 schedule 之后所有定时触发
+    都被唯一约束静默挡掉（`scheduled_dispatch` 里只留一行 WARNING）。
+
+    实测：3 条 2026-08 的僵死 PAUSED 让 3 个定时任务从 8/22 起再没触发过。
+
+    本 task 周期性把停滞超过阈值（默认 24h）的 **scheduled** PAUSED 任务
+    置为 FAILED 并写 ERROR 日志，保留全部历史数据。
+    手动任务的 PAUSED 不清理（那是有意保留的现场）。
+    """
+    from app.services.paused_recovery import recover_stale_paused_tasks as _recover
 
     return _recover()
 
@@ -262,12 +359,21 @@ def scheduled_dispatch(now=None) -> None:
                 "city": schedule.city_code,
                 "keyword_group_ids": schedule.keyword_group_ids or [],
                 "blogger_ids": _expand_blogger_groups(db, schedule.city_code, schedule.blogger_group_ids or []),
+                # 2026-11-10：必须带上 blogger_group_ids。
+                # 原先只放展开后的 blogger_ids，导致 resolve_crawl_scope 算组阈值时
+                # 博主组维度恒为 0 → 博主组配置的 min_likes/min_favorites 在定时任务里完全失效。
+                # blogger_ids（展开后的具体博主）与 blogger_group_ids（组 ID，用于取组阈值）并存。
+                "blogger_group_ids": schedule.blogger_group_ids or [],
                 "schedule_id": schedule.id,
                 "schedule_name": schedule.name,
                 "fired_slot": slot,
             }
             if schedule.recent_filter:
                 params["recent_filter"] = schedule.recent_filter
+            if schedule.min_likes:
+                params["min_likes"] = schedule.min_likes
+            if schedule.min_favorites:
+                params["min_favorites"] = schedule.min_favorites
             task = CrawlTask(type="scheduled", status="PENDING", params=params)
             try:
                 db.add(task)
@@ -338,6 +444,8 @@ def retry_failed_schedules(now=None) -> None:
                 "city": s.city_code,
                 "keyword_group_ids": s.keyword_group_ids or [],
                 "blogger_ids": _expand_blogger_groups(db, s.city_code, s.blogger_group_ids or []),
+                # 2026-11-10：同 scheduled_dispatch，带上组 ID 才能算组阈值
+                "blogger_group_ids": s.blogger_group_ids or [],
                 "schedule_id": s.id,
                 "schedule_name": s.name,
                 "fired_slot": s.last_fired_slot or datetime.now(_DISPATCH_TZ).strftime("%Y-%m-%dT%H:%M"),
@@ -345,6 +453,10 @@ def retry_failed_schedules(now=None) -> None:
             }
             if s.recent_filter:
                 params["recent_filter"] = s.recent_filter
+            if s.min_likes:
+                params["min_likes"] = s.min_likes
+            if s.min_favorites:
+                params["min_favorites"] = s.min_favorites
             task = CrawlTask(type="scheduled", status="PENDING", params=params)
             try:
                 db.add(task)
@@ -374,6 +486,35 @@ def run_crawl(self, task_id: int, run_token=None) -> None:
     这样测试中 ``monkeypatch.setattr("app.tasks.crawl_task.X", ...)`` 能影响 run_crawl
     的实际行为。
     """
+    # 2026-11-09 护栏：SystemExit / KeyboardInterrupt 等 BaseException 不被
+    # `except Exception` 捕获，会**直接杀死 celery worker 进程**（Celery 随后报
+    # "cannot unpack non-iterable ExceptionInfo object"，真实原因被掩盖）。
+    # 这里统一兜住 → 任务标记 FAILED，worker 存活可继续处理下一个任务。
+    try:
+        return _run_crawl_impl(self, task_id, run_token)
+    except SystemExit as exc:
+        _fail_task_safely(task_id, f"任务被 SystemExit 中断（code={exc.code}）：{exc}")
+        raise
+
+
+def _fail_task_safely(task_id: int, message: str) -> None:
+    """把任务标记为 FAILED（独立 Session，不复用可能已损坏的连接）。"""
+    try:
+        session = SessionLocal()
+        try:
+            task = session.get(CrawlTask, task_id)
+            if task is not None and task.status not in ("STOPPED", "FAILED"):
+                task.status = "FAILED"
+                task.error_message = message[:500]
+                session.commit()
+        finally:
+            session.close()
+    except Exception:  # noqa: BLE001 - 兜底路径不能再抛
+        logging.getLogger(__name__).error("标记任务 %s 失败时出错", task_id)
+
+
+def _run_crawl_impl(self, task_id: int, run_token=None) -> None:
+    """run_crawl 的真实实现（由 run_crawl 的护栏包裹）。"""
     db = SessionLocal()
     if not run_token:
         db.close()
@@ -398,10 +539,29 @@ def run_crawl(self, task_id: int, run_token=None) -> None:
 
     watchdog = StopWatchdog(task_id, run_token)
     watchdog.start()
+
+    # 2026-11-12：启动心跳线程 —— 判定「RUNNING 但实际无人执行」的孤儿任务。
+    # 必须独立线程：主线程卡在 PaddleOCR / MiniMax HTTP / opencli 子进程时
+    # 不会调用任何钩子，但心跳照常写 DB，watchdog 才能区分「真在跑」与「孤儿」。
+    from app.services.orphan_watchdog import HeartbeatThread
+
+    heartbeat = HeartbeatThread(
+        task_id,
+        run_token,
+        interval_seconds=get_settings().orphan_heartbeat_interval_seconds,
+        # 从任务自身的 Session 派生 → 心跳与任务写同一个库
+        session_factory=HeartbeatThread.factory_from_session(db),
+    )
+    heartbeat.start()
     try:
         with stop_event_scope(watchdog.stop_event):
             _run_crawl_body(task_id, run_token, db, watchdog.stop_event)
     finally:
+        heartbeat.stop(timeout=2.0)
+        # 执行结束 → 清掉心跳行（任务已不是 RUNNING，留着只会积压脏数据）
+        from app.services.orphan_watchdog import clear_heartbeat
+
+        clear_heartbeat(task_id, session_factory=HeartbeatThread.factory_from_session(db))
         watchdog.stop(timeout=2.0)
 
 
@@ -422,11 +582,11 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
         db.close()
         return
     accounts = load_xhs_accounts(db)
+    # 2026-11-05 抖音扩充：按任务 params.platform 过滤账号（默认 xhs 向后兼容）
+    task_platform = (task.params.get("platform") or "xhs").strip().lower()
+    accounts = [a for a in accounts if getattr(a, "platform", "xhs") == task_platform]
     if not accounts:
-        # 2026-09-12（spec account-profile-binding §4）：废除「无账号回退默认 session
-        # xhs-crawler」——默认 Browser Bridge profile 是用户日常 Chrome（未登录小红书），
-        # 抓取落上去只产出无效结果
-        message = "没有已启用的小红书账号，请先在「配置中心-小红书账号配置」新增并启用账号"
+        message = f"没有已启用的 {'抖音' if task_platform == 'douyin' else '小红书'} 账号（platform={task_platform}），请先在配置中心新增"
         task.status = "FAILED"
         task.error_message = message
         task.current_stage = None
@@ -445,56 +605,210 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
             log(db, task_id, "ERROR", f"Chrome 实例启动失败：{exc}")
             chrome_pool = None  # 退化为默认 CDP（向原 Chrome Browser Bridge）
     account_index = 0
-    # 默认 session（无账号配置）不传 profile_alias 以保持向后兼容
+    # ChromePool 接管时（账号配了 cdp_port）：profile_alias 必须置 None，
+    # 让 opencli 经 cdp_endpoint 直接驱动 ChromePool 的 Chrome（已验证 9223/9224 均带登录态），
+    # 而非经 ``--profile <默认 profile>`` 静默拉起默认 profile 的 Chrome
+    # （2026-11-10 根因修复：之前 account.profile=jjm94buu 恰是 opencli 默认 profile，
+    #   adapter 带 ``--profile jjm94buu`` + 全局死端点 OPENCLI_CDP_ENDPOINT=9222
+    #   → opencli 静默回退默认 profile Chrome，用户实测每次都开进默认 Chrome）。
+    #
     default_profile_alias = account_profile_alias(accounts[0])
-    adapter = OpenCLIAdapter(
-        settings,
-        session=accounts[0].session_name,
-        cdp_endpoint=_resolve_cdp_endpoint_for_account(accounts[0], chrome_pool),
-        profile_alias=default_profile_alias,
-    )
+    # 绑的是 opencli 默认 profile → 不注入 --profile，改走 CDP 直连
+    default_profile_alias = _safe_profile_alias(accounts[0], default_profile_alias)
+    # 2026-11-05 平台路由：douyin 走 DouyinAdapter（opencli douyin 命令族，单通道），
+    # xhs 走组合适配器（API 优先 → OpenCLI 兜底）。
+    if task_platform == "douyin":
+        from app.services.douyin_adapter import DouyinAdapter
+
+        adapter = DouyinAdapter(
+            settings,
+            session=accounts[0].session_name,
+            cdp_endpoint=_resolve_cdp_endpoint_for_account(accounts[0], chrome_pool),
+            profile_alias=default_profile_alias,
+        )
+    else:
+        # 2026-11-05 API-first 改造：统一走组合适配器（API 优先 → OpenCLI 兜底）。
+        # api_first_enabled=False 时组合层直接透传 OpenCLI（行为与旧版一致）。
+        adapter = make_composite_adapter(
+            settings,
+            opencli_adapter_cls=OpenCLIAdapter,  # 从本模块命名空间取，保持测试 monkeypatch 兼容
+            session=accounts[0].session_name,
+            cdp_endpoint=_resolve_cdp_endpoint_for_account(accounts[0], chrome_pool),
+            profile_alias=default_profile_alias,
+        )
     # 注册 task_id 到 adapter 让 run() 自动绑定 PID（如果 adapter 支持）
+        # 下载阶段频次控制（2026-11-09）：搜索阶段有节流，下载阶段原先没有 →
+        # 连续高频请求把账号打到小红书降权（code=-104 / SECURITY_BLOCK）。
+        from app.services.download_rate_limit import build_limiter
+        # 2026-11-10：账号级自适应退避。搜索间隔与下载间隔共用同一个退避表
+        #   —— 被风控的账号，搜索和下载都要一起放慢；换账号时重置。
+        backoff = build_backoff(settings)
+        download_limiter = build_limiter(settings, backoff=backoff)
+        def _threadsafe_assert_active(task_id: int, run_token: str, stop_event) -> None:
+            """线程安全地校验任务仍在执行。
+
+            2026-11-09 修复：execution_guard 会被**后台 DOM 线程**调用，若沿用主线程的
+            SQLAlchemy Session（assert_execution_active(db, ...) → db.execute(...)），
+            sqlite 会报 "bad parameter or other API misuse"（跨线程复用连接）。
+            改为在调用线程内新建独立 Session 查询。
+            """
+            session = SessionLocal()
+            try:
+                assert_execution_active(session, task_id, run_token, stop_event)
+            finally:
+                try:
+                    session.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        def _threadsafe_log(task_id: int, message: str) -> None:
+            """线程安全地写任务告警日志。
+
+            2026-11-07 修复：warning_sink 会被**后台 DOM 线程**调用，若沿用主线程的
+            SQLAlchemy Session（log(db, ...) → db.commit()），会出现跨线程共享连接：
+            sqlite 报 "This session is in 'prepared' state" /
+            "bad parameter or other API misuse"（现场：任务58 期间反复出现）。
+            改为在调用线程内新建独立 Session，用完即关。
+            """
+            session = SessionLocal()
+            try:
+                log(session, task_id, "WARNING", message)
+            except Exception:  # noqa: BLE001 - 日志失败不能影响主流程
+                logging.getLogger(__name__).warning(message)
+            finally:
+                try:
+                    session.close()
+                except Exception:  # noqa: BLE001
+                    pass
     if hasattr(adapter, "bind_task"):
         adapter.bind_task(
             task.id,
             run_token,
-            execution_guard=lambda: assert_execution_active(db, task.id, run_token, stop_event),
-            warning_sink=lambda message: log(db, task.id, "WARNING", message),
+            execution_guard=lambda: _threadsafe_assert_active(task.id, run_token, stop_event),
+            warning_sink=lambda message: _threadsafe_log(task.id, message),
         )
     try:
         if task.started_at is None:
             task.started_at = now_cn()
         db.commit()
-        log(db, task.id, "INFO", "登录预检：检查小红书登录状态")
-        adapter.check_login()
+        log(db, task.id, "INFO", f"登录预检：检查 {'抖音' if task_platform == 'douyin' else '小红书'} 登录状态")
+        preflight = adapter.check_login()
+        # 2026-11-06 抖音：whoami 可能成功返回 {"logged_in": False}（不抛异常），
+        # 必须检查返回值，否则未登录任务会误报「预检通过」继续跑空结果。
+        if isinstance(preflight, dict) and preflight.get("logged_in") is False:
+            raise AuthenticationRequired(
+                f"{'抖音' if task_platform == 'douyin' else '小红书'} 未登录（check_login 返回 logged_in=False）"
+            )
         log(db, task.id, "INFO", "登录预检通过")
         results: list = []
         discovery_failures = 0
         consecutive_failures = 0
 
-        rate_limiter = SearchRateLimiter(settings.search_interval_min, settings.search_interval_max)
+        rate_limiter = SearchRateLimiter(
+            settings.search_interval_min,
+            settings.search_interval_max,
+            backoff=backoff,
+        )
+
+        # ── 搜索阶段账号 failover（2026-11-10 新增）─────────────────────
+        # 背景：搜索阶段此前**没有**任何 failover —— 461 / 验证码 / -104 一旦发生，
+        # 异常直接冒泡到 run_crawl 顶层 → 任务 PAUSED（2026-11-10 任务 #60 现场）。
+        # 现在搜索阶段也走账号链：命中账号级风控 → 切下一个账号重试当前关键词/博主。
+        #
+        # 关键：切换成功后必须把**全局 adapter / account_index** 一并更新，
+        # 否则搜索用账号 B、下载又退回账号 A（等于白切）。
+        def _make_adapter_for_account(account):
+            """按账号构造 adapter（平台路由与初始 adapter 保持一致）。"""
+            profile_alias = _safe_profile_alias(account, account_profile_alias(account))
+            cdp_endpoint = _resolve_cdp_endpoint_for_account(account, chrome_pool)
+            if task_platform == "douyin":
+                from app.services.douyin_adapter import DouyinAdapter
+
+                return DouyinAdapter(
+                    settings,
+                    session=account.session_name,
+                    cdp_endpoint=cdp_endpoint,
+                    profile_alias=profile_alias,
+                )
+            return make_composite_adapter(
+                settings,
+                opencli_adapter_cls=OpenCLIAdapter,  # 从本模块命名空间取，保持测试 monkeypatch 兼容
+                session=account.session_name,
+                cdp_endpoint=cdp_endpoint,
+                profile_alias=profile_alias,
+            )
+
+        def _bind_task_to_adapter(new_adapter):
+            if hasattr(new_adapter, "bind_task"):
+                new_adapter.bind_task(
+                    task.id,
+                    run_token,
+                    execution_guard=lambda: _threadsafe_assert_active(task.id, run_token, stop_event),
+                    warning_sink=lambda message: _threadsafe_log(task.id, message),
+                )
+
+        def _on_search_account_switched(new_adapter, new_index):
+            """搜索阶段切号成功 → 同步全局 adapter / account_index。"""
+            nonlocal adapter, account_index
+            adapter = new_adapter
+            account_index = new_index
+            # 换账号 = 新账号新 cookie → 该账号的退避倍率重置回基准
+            backoff.reset(accounts[new_index].session_name)
+
+        def _on_search_account_blocked(blocked_account):
+            """搜索阶段命中账号级风控 → 该账号退避倍率上调。"""
+            backoff.record_block(getattr(blocked_account, "session_name", "default"))
+
+        search_adapter = AccountFailoverProxy(
+            inner=adapter,
+            accounts=accounts,
+            account_index=account_index,
+            settings=settings,
+            db=db,
+            task=task,
+            platform=task_platform,
+            make_adapter=_make_adapter_for_account,
+            bind_task=_bind_task_to_adapter,
+            on_switched=_on_search_account_switched,
+            chrome_pool=chrome_pool,
+            open_login=lambda ad, acc: open_account_login(
+                ad, settings, log_sink=lambda m: log(db, task.id, "WARNING", m), platform=task_platform
+            ),
+            wait_login=lambda ad, acc: wait_for_login(ad, settings),
+            log_sink=lambda level, msg: log(db, task.id, level, msg),
+            on_account_blocked=_on_search_account_blocked,
+        )
 
         def _run_throttled_search(query: str, recent: str):
-            return throttled_search(db, settings, task, adapter, query, recent, run_token, rate_limiter)
+            # 用 search_adapter（failover 代理）而非裸 adapter —— 否则搜索阶段
+            # 的风控异常会绕过 failover 直接冒泡成 PAUSED。
+            return throttled_search(
+                db, settings, task, search_adapter, query, recent, run_token, rate_limiter
+            )
 
         # 断点续跑：resume_state 有效且搜索已完成 → 跳过搜索阶段（spec: 2026-09-12-crawl-resume-checkpoint §2.2）
-        resume = task.resume_state if isinstance(task.resume_state, dict) else None
-        if resume and resume.get("version") == 1 and resume.get("search_completed"):
-            results = [(r[0], r[1]) for r in (resume.get("search_results") or [])]
+        resumed = resume_search_results(task)
+        if resumed is not None:
+            results = resumed
             discovery_failures = 0
+            resume_state = task.resume_state if isinstance(task.resume_state, dict) else {}
             log(
                 db, task.id, "INFO",
                 f"断点续跑：跳过搜索阶段，恢复 {len(results)} 篇结果"
-                f"（已完成发现 {len(resume.get('bloggers') or [])} 个博主 / {len(resume.get('keywords') or [])} 个关键词）",
+                f"（已完成发现 {len(resume_state.get('bloggers') or [])} 个博主 / {len(resume_state.get('keywords') or [])} 个关键词）",
             )
         else:
+            # 传 search_adapter（failover 代理）而非裸 adapter：
+            #   - blogger_notes 走代理 → 博主发现阶段的风控也能切账号
+            #   - 关键词搜索走 _run_throttled_search → 内部用 search_adapter
             results, discovery_failures = _collect_crawl_results(
-                db, settings, task, adapter, _run_throttled_search, run_token,
+                db, settings, task, search_adapter, _run_throttled_search, run_token,
             )
 
         results = deduplicate_results(results)
         task.total_notes = len(results)
         db.commit()
+
+
 
         def on_failure(entry, exc: Exception) -> None:
             db.rollback()
@@ -507,25 +821,27 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
             # 失败也计入 staged_notes（让账号轮询能触发，避免连续失败卡在同一账号）
             staged_notes.append(SimpleNamespace(note=None, combined_text="", reference_now=None))
 
-        def reset_adapter_session(current_adapter: OpenCLIAdapter, reason: str) -> OpenCLIAdapter:
+        def reset_adapter_session(current_adapter, reason: str):
             """强制重建 CDP 连接，释放 Chrome profile 状态。失败仅 WARNING，不中断任务。"""
             try:
                 current_adapter.close_session()
             except Exception as exc:
                 log(db, task.id, "WARNING", f"adapter.close_session 失败（{reason}，忽略继续）：{exc}")
-            new_adapter = OpenCLIAdapter(
+            new_adapter = make_composite_adapter(
                 settings,
+                opencli_adapter_cls=OpenCLIAdapter,  # 从本模块命名空间取，保持测试 monkeypatch 兼容
                 session=accounts[account_index].session_name,
                 cdp_endpoint=_resolve_cdp_endpoint_for_account(accounts[account_index], chrome_pool),
-                # 默认 session（id=None）不注入 profile_alias，保持向后兼容
-                profile_alias=account_profile_alias(accounts[account_index]),
+                # 2026-11-10：ChromePool 接管时 profile_alias 置 None（与主 adapter 一致），
+                # 避免重建 adapter 时重新带 --profile <默认 profile> 拉起默认 Chrome
+                profile_alias=_safe_profile_alias(accounts[account_index], account_profile_alias(accounts[account_index])),
             )
             if hasattr(new_adapter, "bind_task"):
                 new_adapter.bind_task(
                     task.id,
                     run_token,
-                    execution_guard=lambda: assert_execution_active(db, task.id, run_token, stop_event),
-                    warning_sink=lambda message: log(db, task.id, "WARNING", message),
+                    execution_guard=lambda: _threadsafe_assert_active(task.id, run_token, stop_event),
+                    warning_sink=lambda message: _threadsafe_log(task.id, message),
                 )
             return new_adapter
 
@@ -553,8 +869,12 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
         attempts = settings.pipeline_stage_max_retries
         delay = settings.pipeline_stage_retry_delay_seconds
 
-        # 阶段 1：逐篇下载详情 + 图片（串行，opencli 不支持并发；OCR 延后到阶段 1.5 集中执行）
+        # 阶段 1：逐篇下载详情 + 图片（串行，opencli 不支持并发）
+        # 2026-11-10 流式 OCR：每累积 ocr_stream_batch_size 篇就流式 OCR 一批，
+        # 与下一批下载时间重叠（OCR 在 DB/CPU 侧，下载在网络侧），缩短总时长。
         staged_notes: list = []
+        ocr_stream_index = 0  # 下一个待流式 OCR 的 staged_notes 下标
+        ocr_stream_batch = max(0, int(getattr(settings, "ocr_stream_batch_size", 0) or 0))
         empty_streak = 0  # 连续空详情熔断计数器
         empty_threshold = max(1, settings.crawl_empty_detail_threshold)  # 防 0/负数
         reset_interval = max(0, settings.crawl_session_reset_interval)  # 0 表示禁用
@@ -581,8 +901,18 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
                 staged = download_note(
                     db, task, run_token, entry[0], entry[1], adapter, settings,
                     excluded_words=excluded_words_cache.setdefault(entry[0], load_excluded_words_for_city(db, entry[0])),
+                    rate_limiter=download_limiter,
+                    account_key=getattr(accounts[account_index], "session_name", "default") if accounts else "default",
+                    # 2026-11-10：阈值前置到「详情之后、图片之前」，不达标不下图
+                    min_likes=scope.min_likes,
+                    min_favorites=scope.min_favorites,
                 )
                 if staged is not None:
+                    # 2026-11-10: 下载成功 → 该账号退避倍率回落（连续成功 recover_after 次归 1.0）
+                    backoff.record_success(
+                        getattr(accounts[account_index], "session_name", "default")
+                        if accounts else "default"
+                    )
                     # min engagement 过滤：组配置阈值不达标时跳过不入库
                     # 用 getattr 兼容测试中的 SimpleNamespace fake（不必显式带 like/collect 字段）
                     note_like = getattr(staged.note, "like_count", None)
@@ -618,6 +948,10 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
                                 retry_staged = download_note(
                                     db, task, run_token, entry[0], entry[1], adapter, settings,
                                     excluded_words=excluded_words_cache.setdefault(entry[0], load_excluded_words_for_city(db, entry[0])),
+                                    rate_limiter=download_limiter,
+                                    account_key=getattr(accounts[account_index], "session_name", "default") if accounts else "default",
+                                    min_likes=scope.min_likes,
+                                    min_favorites=scope.min_favorites,
                                 )
                                 if retry_staged is not None:
                                     if retry_staged.note.content and retry_staged.note.content.strip():
@@ -662,18 +996,21 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
                             f"账号轮询：每 {rotation_n} 篇切换一次，{old_name!r} → {new_name!r}（已抓 {len(staged_notes)} 篇）",
                         )
                         account_index = next_idx
-                        adapter = OpenCLIAdapter(
+                        adapter = make_composite_adapter(
                             settings,
+                            opencli_adapter_cls=OpenCLIAdapter,  # 从本模块命名空间取，保持测试 monkeypatch 兼容
                             session=accounts[account_index].session_name,
                             cdp_endpoint=_resolve_cdp_endpoint_for_account(accounts[account_index], chrome_pool),
-                            profile_alias=account_profile_alias(accounts[account_index]),
+                            # 2026-11-10：ChromePool 接管时 profile_alias 置 None（与主 adapter 一致），
+                            # 避免账号轮换重建 adapter 时重新带 --profile <默认 profile> 拉起默认 Chrome
+                            profile_alias=_safe_profile_alias(accounts[account_index], account_profile_alias(accounts[account_index])),
                         )
                         if hasattr(adapter, "bind_task"):
                             adapter.bind_task(
                                 task.id,
                                 run_token,
-                                execution_guard=lambda: assert_execution_active(db, task.id, run_token, stop_event),
-                                warning_sink=lambda message: log(db, task.id, "WARNING", message),
+                                execution_guard=lambda: _threadsafe_assert_active(task.id, run_token, stop_event),
+                                warning_sink=lambda message: _threadsafe_log(task.id, message),
                             )
                 # 正常返回（含标题不匹配/已存在等跳过）说明链路健康，连续失败计数清零
                 consecutive_failures = 0
@@ -689,8 +1026,8 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
                 # 详情空值熔断等 CrawlHalted 由 for 循环抛出；阶段 1 不吞咽，重新向上传播
                 # 让 run_crawl 顶部 except (CrawlHalted) 处理（写 PAUSED + error_message）
                 raise
-            except (AuthenticationRequired, VerificationRequired) as exc:
-                # 当前账号失效（未登录/扫码超时/风控验证）：
+            except (AuthenticationRequired, VerificationRequired, XhsAccountRateLimited) as exc:
+                # 当前账号失效（未登录/扫码超时/风控验证/被限权 -104）：
                 # ① 主动登出失效账号（清 cookie）+ 释放其 Chrome 实例
                 # ② run_with_adapter_failover 链式探测：primary=失效账号本身（重给一次
                 #    扫码/重试机会）→ 其后所有账号；未登录的自动打开登录页并同步等待扫码
@@ -698,6 +1035,11 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
                 # spec: docs/superpowers/specs/2026-09-01-crawl-task-failover-integration-design.md
                 db.rollback()
                 cleanup_incomplete_note(db, entry[1]["url"])
+                # 2026-11-10: 账号级风控 → 该账号退避倍率上调（下次请求间隔被放大）
+                backoff.record_block(
+                    getattr(accounts[account_index], "session_name", "default")
+                    if accounts else "default"
+                )
                 # ① 主动登出当前失效账号（失败静默，不阻断切换）
                 try:
                     adapter.logout()
@@ -719,12 +1061,14 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
                             chrome_pool.acquire(account.session_name)
                         except Exception:  # noqa: BLE001
                             pass
-                    return OpenCLIAdapter(
+                    return make_composite_adapter(
                         settings,
+                        opencli_adapter_cls=OpenCLIAdapter,  # 从本模块命名空间取，保持测试 monkeypatch 兼容
                         session=account.session_name,
                         cdp_endpoint=_resolve_cdp_endpoint_for_account(account, chrome_pool),
-                        # 默认 session（id=None 的 SimpleNamespace）不注入 profile_alias，保持向后兼容
-                        profile_alias=account_profile_alias(account),
+                        # 2026-11-10：ChromePool 接管时 profile_alias 置 None（与主 adapter 一致），
+                        # 否则 failover 重建 adapter 会带 --profile <默认 profile> 拉起默认 Chrome
+                        profile_alias=_safe_profile_alias(account, account_profile_alias(account)),
                     )
 
                 def _failover_bind_task(new_adapter):
@@ -732,8 +1076,8 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
                         new_adapter.bind_task(
                             task.id,
                             run_token,
-                            execution_guard=lambda: assert_execution_active(db, task.id, run_token, stop_event),
-                            warning_sink=lambda message: log(db, task.id, "WARNING", message),
+                            execution_guard=lambda: _threadsafe_assert_active(task.id, run_token, stop_event),
+                            warning_sink=lambda message: _threadsafe_log(task.id, message),
                         )
 
                 def _failover_command(new_adapter, account):
@@ -750,7 +1094,7 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
                     if not logged:
                         log(db, task.id, "INFO", f"账号 {account.name!r} 未登录，打开登录页等待扫码")
                         try:
-                            open_account_login(new_adapter, settings)
+                            open_account_login(new_adapter, settings, platform=task_platform)
                         except Exception:  # noqa: BLE001
                             pass
                         try:
@@ -766,9 +1110,11 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
                         staged = download_note(
                             db, task, run_token, entry[0], entry[1], new_adapter, settings,
                             excluded_words=excluded_words_cache.setdefault(entry[0], load_excluded_words_for_city(db, entry[0])),
+                            rate_limiter=download_limiter,
+                            account_key=getattr(account, "session_name", "default"),
                         )
-                    except (AuthenticationRequired, VerificationRequired) as retry_exc:
-                        # 该账号登录后仍失效 → 链式试下一个账号
+                    except (AuthenticationRequired, VerificationRequired, XhsAccountRateLimited) as retry_exc:
+                        # 该账号登录后仍失效（或被限权）→ 链式试下一个账号
                         db.rollback()
                         cleanup_incomplete_note(db, entry[1]["url"])
                         log(db, task.id, "WARNING", f"切换并登录账号 {account.name!r} 后仍失效：{retry_exc}，尝试下一个账号")
@@ -791,6 +1137,8 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
                     nonlocal account_index, switched
                     account_index = accounts.index(used_account)
                     switched = True
+                    # 2026-11-10: 换账号 = 新 cookie → 该账号退避倍率重置
+                    backoff.reset(used_account.session_name)
 
                 try:
                     run_with_adapter_failover(
@@ -819,8 +1167,37 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
                         f"最近一次错误：{exc}。请检查浏览器登录/验证状态后点「检测登录并继续」，或「结束抓取」。"
                     )
 
-        # 阶段 1.5：集中 OCR（全部下载完成后执行；逐篇之间响应停止请求）
-        for staged in staged_notes:
+            # ─── 流式 OCR（2026-11-10）：每累积一批就把「已下载未 OCR」的流式处理掉 ───
+            # 与下一批下载时间重叠（OCR 走 DB/CPU，下载走网络），缩短总时长。
+            # PaddleOCR 引擎内部有 _infer_lock 保证串行安全；逐篇间响应停止请求。
+            # 单篇 OCR 失败不中断下载主流程（与阶段 1.5 的容错语义一致；
+            # ocr_staged_note 内部已捕获单张图失败，这里兜住函数级异常）。
+            if ocr_stream_batch > 0 and len(staged_notes) - ocr_stream_index >= ocr_stream_batch:
+                while ocr_stream_index < len(staged_notes):
+                    _staged = staged_notes[ocr_stream_index]
+                    ocr_stream_index += 1
+                    if getattr(_staged, "note", None) is None:
+                        continue
+                    if not getattr(_staged, "needs_ocr", True):
+                        continue
+                    try:
+                        set_progress(db, task, run_token, "OCR", _staged.note.title)
+                        assert_execution_active(db, task.id, run_token)
+                        ocr_staged_note(db, task, _staged, settings)
+                    except ExecutionStopped:
+                        db.rollback()
+                        finish_stop_if_requested(db, task.id, run_token)
+                        return
+                    except ExecutionSuperseded:
+                        db.rollback()
+                        return
+                    except Exception as ocr_exc:  # noqa: BLE001 - 单篇流式 OCR 失败不拖垮下载
+                        db.rollback()
+                        log(db, task.id, "WARNING",
+                            f"流式 OCR 单篇失败（下载继续，阶段 1.5 会重试）：{ocr_exc}")
+
+        # 阶段 1.5：OCR 收尾（流式已消化前 ocr_stream_index 篇；这里只处理剩余 + 流式关闭时的全部）
+        for staged in staged_notes[ocr_stream_index:] if ocr_stream_batch > 0 else staged_notes:
             if getattr(staged, "note", None) is None:
                 # 下载失败占位（on_failure 追加的 SimpleNamespace），不进 OCR
                 continue
@@ -922,7 +1299,7 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
         # 之后用已关闭 session 打开登录页会失败。
         page_kind = "验证页面" if isinstance(exc, VerificationRequired) else "登录页面，请完成扫码后点击「继续抓取」"
         try:
-            if open_account_login(adapter, settings, log_sink=lambda m: log(db, task.id, "WARNING", m)):
+            if open_account_login(adapter, settings, log_sink=lambda m: log(db, task.id, "WARNING", m), platform=task_platform):
                 log(db, task.id, "INFO", f"已自动打开账号 {adapter.session} 的小红书{page_kind}")
             else:
                 log(db, task.id, "WARNING", f"自动打开账号 {adapter.session} 登录页失败，请从仪表盘手动打开")

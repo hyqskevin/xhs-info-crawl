@@ -107,6 +107,9 @@ def _summary(note: Note, activity_count: int, ocr_texts: list[str] | None = None
         "review_status": note.review_status,
         "activity_count": activity_count,
         "source_url": note.source_url,
+        # 2026-11-05 抖音只取链接：媒体直链与来源平台
+        "media_url": getattr(note, "media_url", None),
+        "platform": getattr(note, "platform", "xhs"),
         "summary": text,
         "summary_truncated": truncated,
         "like_count": note.like_count,

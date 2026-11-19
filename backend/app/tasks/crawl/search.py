@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.models.blogger_city import BloggerCity
 from app.models.blogger_group import BloggerGroup, BloggerGroupMember
@@ -17,6 +17,7 @@ from app.models.keyword_group import KeywordGroupCity
 from app.models.task import CrawlTask
 from app.services.crawler import AuthenticationRequired, CrawlHalted
 from app.services.crawl_scope import resolve_crawl_scope
+from app.services.engagement import parse_count
 from app.services.opencli_adapter import OpenCLIAdapter
 from app.services.search_rate_limit import (
     SearchRateLimiter,
@@ -113,6 +114,9 @@ def throttled_search(db, settings, task, adapter, query, recent, run_token=None,
 
     注：原位于 run_crawl 闭包内，提取为模块级以便测试 monkeypatch；行为完全等价。
     rate_limiter 必须由调用方复用同一个实例，否则 monkeypatch 不生效。
+
+    2026-11-10：限流器接账号维度 —— 被风控的账号其搜索间隔被自适应退避放大。
+    账号键取 adapter.session（与下载阶段的 account_key 同一命名空间）。
     """
     week_key = iso_week_key()
     if weekly_search_count(db, week_key) >= settings.weekly_search_limit:
@@ -120,12 +124,52 @@ def throttled_search(db, settings, task, adapter, query, recent, run_token=None,
         return None
     if rate_limiter is None:
         rate_limiter = SearchRateLimiter(settings.search_interval_min, settings.search_interval_max)
-    delay = rate_limiter.next_delay()
+    account_key = getattr(adapter, "session", None)
+    delay = rate_limiter.next_delay(account=account_key)
     if delay and run_token is not None:
         rate_limit_sleep(delay, guard=lambda: assert_execution_active(db, task.id, run_token))
     found = adapter.search_recent(query, recent)
     increment_weekly_search(db, week_key)
     return found
+
+
+def resume_search_results(task: CrawlTask) -> list[tuple[str, dict]] | None:
+    """从 task.resume_state 恢复搜索阶段的发现结果。
+
+    返回 None 表示**没有可用的断点**（无 resume_state / 版本不匹配 / 搜索未完成），
+    调用方应重新执行搜索阶段。
+
+    spec: 2026-09-12-crawl-resume-checkpoint §2.2
+    """
+    state = task.resume_state if isinstance(task.resume_state, dict) else None
+    if not state or state.get("version") != 1 or not state.get("search_completed"):
+        return None
+    return [(r[0], r[1]) for r in (state.get("search_results") or [])]
+
+
+def _resolve_min_likes(db, task_params: dict) -> int:
+    """本次任务的点赞阈值（组阈值 ∪ 任务级阈值，取 max）。
+
+    与 crawl_task.py 里 `resolve_crawl_scope(db, None, task.params)` 的口径一致
+    （组阈值与城市无关，故此处传 city=None 即可）。
+    """
+    scope = resolve_crawl_scope(db, None, task_params)
+    return scope.min_likes
+
+
+def _passes_min_likes(item: dict, min_likes: int) -> bool:
+    """搜索阶段点赞前置过滤。
+
+    - min_likes == 0 → 不过滤
+    - 拿不到点赞数（无 likes_raw / 解析失败）→ 放行（未知不误杀）
+    - 有点赞数且低于阈值 → 不通过
+    """
+    if min_likes <= 0:
+        return True
+    likes = parse_count(item.get("likes_raw"))
+    if likes is None:
+        return True
+    return likes >= min_likes
 
 
 def _collect_crawl_results(
@@ -141,6 +185,10 @@ def _collect_crawl_results(
     - results: list of (city_code, item)；item 含 _matched_keywords 字段
     - discovery_failures: 博主层失败计数（连续失败熔断在调用方处理）
     - CrawlHalted 由博主层连续失败触发，由调用方捕获
+
+    注：签名保持 6 个位置参数不变 —— 测试桩（_stub_collect_results）
+    是固定签名，加参数会让所有桩调用崩溃。
+    2026-11-19 的博主路径节流改由传输层全局节拍器承担（见下方注释）。
     """
     results: list[tuple[str, dict]] = []
     discovery_failures = 0
@@ -160,6 +208,12 @@ def _collect_crawl_results(
     if requested_cities:
         city_query = city_query.where(City.code.in_(requested_cities))
     cities = list(db.scalars(city_query.order_by(City.id)).all())
+    # 2026-11-10：搜索阶段点赞前置过滤。
+    # opencli search / user 返回里已带 likes（DOM 文本），在这里就能判掉低赞笔记，
+    # 省掉「详情 + 图片」两波请求 —— 这些请求正是账号被风控的主要来源。
+    # 收藏数只有详情页才有，仍在下载后过滤。
+    # 阈值与城市无关（组阈值按组 ID + 任务级阈值），提到城市循环外算一次。
+    min_likes = _resolve_min_likes(db, task.params)
     if cities:
         for city in cities:
             scope = resolve_crawl_scope(db, city, task.params)
@@ -182,15 +236,25 @@ def _collect_crawl_results(
                     bucket[row.blogger_id].append(row.city_code)
                 blogger_id_to_cities = dict(bucket)
             recent_filter = task.params.get("recent_filter") or city.recent_filter
+            prefiltered = 0
             for keyword in scope.keywords:
                 found = throttled_search(f"{city.name} {keyword}", recent_filter)
                 if found is None:
                     break
                 for item in found:
+                    if not _passes_min_likes(item, min_likes):
+                        prefiltered += 1
+                        continue
                     tagged = dict(item)
                     tagged["_matched_keywords"] = [keyword]
                     results.append((city.code, tagged))
                 assert_execution_active(db, task.id, run_token)
+            if min_likes > 0 and prefiltered:
+                log(
+                    db, task.id, "INFO",
+                    f"搜索阶段点赞过滤：跳过 {prefiltered} 篇（likes < {min_likes}），"
+                    f"剩余 {len(results)} 篇进入下载阶段",
+                )
             for blogger in scope.bloggers:
                 username = (blogger.username or "").strip()
                 if not username:
@@ -198,13 +262,27 @@ def _collect_crawl_results(
                     continue
                 try:
                     items = adapter.blogger_notes(username, blogger.profile_url or "")
-                except (AuthenticationRequired, ExecutionStopped, ExecutionSuperseded):
+                except (AuthenticationRequired, ExecutionStopped, ExecutionSuperseded, CrawlHalted):
+                    # 2026-11-10：CrawlHalted（搜索阶段所有账号均被风控）必须直通，
+                    # 不能被下面的通用 except 吞成「博主抓取失败」——那会让
+                    # 任务继续空跑而不是停在 PAUSED 让人处理验证码。
                     raise
                 except Exception as exc:
                     discovery_failures += 1
-                    task.error_message = f"博主 {username!r} 抓取失败：{exc}"
+                    message = f"博主 {username!r} 抓取失败：{exc}"
+                    # 2026-11-10：改用 UPDATE 直写，不依赖 ORM 对象是否还 attached。
+                    # 背景：task 对象可能在执行过程中被 session.close() 脱管
+                    # （_threadsafe_assert_active 用独立 Session，测试里 monkeypatch
+                    # 成同一个 Session → close() 会 expunge 全部对象），
+                    # 此时 `task.error_message = ...` 是静默失效的 no-op，
+                    # 报错信息写不进 DB，任务状态变成 COMPLETED_WITH_ERRORS 但无原因。
+                    db.execute(
+                        update(CrawlTask)
+                        .where(CrawlTask.id == task.id)
+                        .values(error_message=message[:500])
+                    )
                     db.commit()
-                    log(db, task.id, "ERROR", task.error_message)
+                    log(db, task.id, "ERROR", message)
                     consecutive_failures += 1
                     if consecutive_failures >= settings.consecutive_note_failure_limit:
                         raise CrawlHalted(
@@ -220,6 +298,10 @@ def _collect_crawl_results(
                     log(db, task.id, "INFO", f"博主 {username!r} 抓取上限 {blogger.max_notes_per_crawl}，截断至 {blogger.max_notes_per_crawl} 篇")
                     items = items[:blogger.max_notes_per_crawl]
                 for item in items:
+                    # 2026-11-10：博主笔记同样走点赞前置过滤
+                    if not _passes_min_likes(item, min_likes):
+                        prefiltered += 1
+                        continue
                     tagged = dict(item)
                     tagged["_matched_blogger_id"] = blogger.id
                     tagged["_matched_blogger_username"] = blogger.username
@@ -242,6 +324,9 @@ def _collect_crawl_results(
                     quota_exceeded = True
                     break
                 for item in found:
+                    # 2026-11-10：不限城市路径同样走点赞前置过滤
+                    if not _passes_min_likes(item, min_likes):
+                        continue
                     tagged = dict(item)
                     tagged["_matched_keywords"] = [keyword]
                     results.append((city_code, tagged))

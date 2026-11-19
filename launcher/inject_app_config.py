@@ -7,7 +7,8 @@
     <script>
     window.__APP_CONFIG__ = {
       apiBaseUrl: "http://127.0.0.1:8001",
-      webPort: 5174
+      webPort: 5174,
+      auth401BreakerThreshold: 2
     };
     </script>
 
@@ -21,6 +22,12 @@ from pathlib import Path
 
 from launcher.env_utils import read_env_value
 from launcher.ports import API_PORT_DEFAULT, WEB_PORT_DEFAULT
+
+# 前端 401 熔断阈值的注入键与兜底默认值。
+# .env 用 VITE_AUTH_401_BREAKER_THRESHOLD,注入到 window.__APP_CONFIG__ 后
+# 前端读 auth401BreakerThreshold(见 frontend/src/utils/navigation.ts)。
+AUTH_401_BREAKER_ENV_KEY = "VITE_AUTH_401_BREAKER_THRESHOLD"
+AUTH_401_BREAKER_DEFAULT = 2
 
 
 _INJECTED_RE = re.compile(
@@ -65,6 +72,17 @@ def inject_app_config(dist: Path, env_file: Path) -> None:
     api_port = read_env_value(env_file, "API_PORT", str(API_PORT_DEFAULT))
     web_port = read_env_value(env_file, "WEB_PORT", str(WEB_PORT_DEFAULT))
 
+    # 401 熔断阈值:非整数/小于 1 的脏值一律回落默认,不让坏配置打进前端
+    breaker_raw = read_env_value(
+        env_file, AUTH_401_BREAKER_ENV_KEY, str(AUTH_401_BREAKER_DEFAULT)
+    )
+    try:
+        breaker_threshold = int(breaker_raw)
+    except ValueError:
+        breaker_threshold = AUTH_401_BREAKER_DEFAULT
+    if breaker_threshold < 1:
+        breaker_threshold = AUTH_401_BREAKER_DEFAULT
+
     # apiBaseUrl 包含 /api/v1 路径前缀,前端 axios baseURL 直接拼
     # (避免开发/生产两套 baseURL 逻辑;VITE_API_BASE_URL=/api/v1 配合 vite proxy 仅开发用)
     config_block = (
@@ -74,6 +92,7 @@ def inject_app_config(dist: Path, env_file: Path) -> None:
             {
                 "apiBaseUrl": f"http://{api_host}:{api_port}/api/v1",
                 "webPort": int(web_port),
+                "auth401BreakerThreshold": breaker_threshold,
             },
             ensure_ascii=False,
         )

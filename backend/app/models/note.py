@@ -28,6 +28,10 @@ class Note(Base):
     like_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     collect_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     comment_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 2026-11-05 抖音扩充：来源平台（'xhs'|'douyin'），迁移 0032
+    platform: Mapped[str] = mapped_column(String(16), default="xhs", server_default="xhs", index=True)
+    # 2026-11-05 抖音只取链接：视频/图片直链（不下载媒体时只落链接）
+    media_url: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 class NoteImage(Base):
     __tablename__ = "note_images"

@@ -57,9 +57,11 @@ const xhsLoginTag = computed(() => {
     const accounts = v.accounts || []
     const loggedCount = accounts.filter((a: any) => a.logged_in).length
     if (loggedCount > 1) {
-      return { type: 'success' as const, text: `已登录 ${loggedCount} 个账号: ${v.account_name || v.username || v.user_id || '未知'}` }
+      const first = accounts.find((a: any) => a.logged_in)
+      return { type: 'success' as const, text: `已登录 ${loggedCount} 个账号: ${first?.account_name || first?.username || first?.user_id || '未知'}` }
     }
-    return { type: 'success' as const, text: `已登录: ${v.account_name || v.username || v.user_id || '未知账号'}` }
+    const single = accounts.find((a: any) => a.logged_in)
+    return { type: 'success' as const, text: `已登录: ${single?.account_name || single?.username || single?.user_id || '未知账号'}` }
   }
   if (v.logged_in === false) {
     // 全部账号 not_started（Chrome 均未运行）≠ 未登录，是环境未就绪
@@ -82,6 +84,13 @@ const accountChipType = (acc: any) => {
   if (acc.logged_in) return 'success' as const
   if (acc.not_started) return 'info' as const
   return 'danger' as const
+}
+// 该 profile 是否为 opencli 默认 profile（daemon 自身默认连接，非账号专属）。
+// 默认 profile 会串号 + 静默回退默认 Chrome，仪表盘标红提示用户改绑专属 profile。
+// default_profile 来自 /diagnostics/snapshot 透出的 opencli defaultContextId。
+const isDefaultProfile = (profile: string | null | undefined): boolean => {
+  const def = (diagnostics.value as any).default_profile
+  return !!profile && !!def && profile === def
 }
 // 登录卡提示文案：优先按账号状态给出可行动指引
 const xhsLoginHint = computed(() => {
@@ -302,21 +311,30 @@ async function probeAccountLogins() {
       logged_in: a.login_status === 'logged_in',
       user_id: a.platform_user_id || null,
       username: null,
+      // 2026-11-10：透传 DB 里的 profile / cdp_port，供仪表盘展示「绑定的 Chrome profile」。
+      // 此前未透传 → acc.profile 恒为 undefined → 徽标永不显示（"检测不到 profile"）。
+      profile: a.profile || null,
+      cdp_port: a.cdp_port || null,
     }))
     const applyResult = (sessionName: string, data: any) => {
       const entry = (diagnostics.value.xhs_login.accounts || []).find((x: any) => x.session_name === sessionName)
       if (!entry) return
-      entry.user_id = data.platform_user_id || null
+      entry.user_id = data.uid || data.platform_user_id || null
       // not_started = Chrome 实例未运行（≠ 未登录）：登录态是 profile 持久的，
       // 不被"Chrome 没开"覆盖；UI 单独标记 not_started
-      entry.not_started = data.login_status === 'not_started' || data.reason === 'not_started'
+      entry.not_started = data.reason === 'no_instance' || data.db_login_status === 'not_started'
       if (!entry.not_started) entry.logged_in = !!data.logged_in
     }
+    // 2026-11-10：改用 **profile-probe**（纯 CDP 只读）替代 /check-login。
+    // /check-login 走 adapter.check_login(foreground=True) → 拉前台窗口，且 eval
+    // 在 about:blank 上失败时会再开一个新 tab（且「保留不关」）→ 每次探测都留下
+    // 空白页，仪表盘启动时累积成 6-10 个无用窗口。
+    // profile-probe 只读现有 tab 的 cookie / localStorage，零副作用。
     const CHUNK = 5
     for (let i = 0; i < xhsAccounts.value.length; i += CHUNK) {
       await Promise.all(xhsAccounts.value.slice(i, i + CHUNK).map(async (acc: any) => {
         try {
-          const res = await api.checkXhsAccountLogin(acc.id)
+          const res = await api.xhsAccountProfileProbe(acc.id)
           applyResult(acc.session_name, res.data.data || {})
         } catch {
           applyResult(acc.session_name, { logged_in: false })
@@ -626,6 +644,12 @@ onUnmounted(() => {
                 <ElTag :type="accountChipType(acc)" size="small">
                   {{ acc.account_name }}: {{ accountChipLabel(acc) }}
                 </ElTag>
+                <span
+                  v-if="acc.profile"
+                  class="profile-badge"
+                  :class="{ 'profile-badge--default': isDefaultProfile(acc.profile) }"
+                  :title="isDefaultProfile(acc.profile) ? '该 profile 是 opencli 默认 profile，建议改绑专属 profile' : '绑定的 Chrome profile'"
+                >profile: {{ acc.profile }}</span>
                 <ElButton
                   v-if="!acc.logged_in && accountIdBySession(acc.session_name) !== null"
                   size="small"
@@ -930,4 +954,22 @@ onUnmounted(() => {
 .system-detail { color: var(--el-text-color-secondary); font-size: 12px; }
 .account-status-list { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
 .account-status-item { display: flex; align-items: center; gap: 4px; }
+/* 账号绑定的 Chrome profile 徽标（2026-11-10）：默认 profile 标红提示改绑专属 */
+.profile-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  font-size: 11px;
+  line-height: 1.6;
+  border-radius: 10px;
+  white-space: nowrap;
+  color: var(--el-color-info-dark-2, #606266);
+  background: var(--el-fill-color-light, rgba(144, 147, 153, 0.12));
+  border: 1px solid var(--el-border-color-lighter, rgba(144, 147, 153, 0.25));
+}
+.profile-badge--default {
+  color: #b26a00;
+  background: rgba(230, 162, 60, 0.14);
+  border-color: rgba(230, 162, 60, 0.4);
+}
 </style>
