@@ -2,7 +2,7 @@ import os
 from collections.abc import Generator
 from pathlib import Path
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -18,8 +18,46 @@ class Base(DeclarativeBase):
 
 
 def create_database_engine(settings: Settings) -> Engine:
-    connect_args = {"check_same_thread": False} if settings.effective_database_url.startswith("sqlite") else {}
-    return create_engine(settings.effective_database_url, connect_args=connect_args)
+    """创建 DB 引擎。
+
+    SQLite 并发加固（2026-11-19）：
+    - ``journal_mode=WAL``：读写不互斥，worker 写心跳不再阻塞 API 读。
+    - ``busy_timeout=30000``：拿不到锁时**等待 30s** 重试，而不是立刻抛
+      ``database is locked``。
+      此前默认值是 0（立即报错）→ 2026-11-14~16 worker 日志里出现 40 次
+      「写心跳失败: database is locked」→ 心跳断档 → watchdog 判定孤儿 →
+      正在跑的任务被误回收重跑。
+    - ``synchronous=NORMAL``：WAL 模式下兼顾安全与吞吐（崩溃丢最后事务，
+      不损坏 DB）。
+    """
+    if settings.effective_database_url.startswith("sqlite"):
+        connect_args = {
+            "check_same_thread": False,
+            "timeout": 30,
+        }
+        engine = create_engine(settings.effective_database_url, connect_args=connect_args)
+        _apply_sqlite_pragmas(engine)
+        return engine
+    return create_engine(settings.effective_database_url)
+
+
+def _apply_sqlite_pragmas(engine: Engine) -> None:
+    """给每个新 SQLite 连接设置 WAL / busy_timeout / synchronous。
+
+    通过 ``event.listens_for`` 绑定到 connect 事件，确保**每条连接**都生效
+    （PRAGMA 是连接级设置，只在 engine 创建时设一次对后续新连接无效）。
+    """
+
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragma(dbapi_conn, _record) -> None:  # noqa: ANN001
+        cursor = dbapi_conn.cursor()
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA foreign_keys=ON")
+        finally:
+            cursor.close()
 
 
 settings = get_settings()

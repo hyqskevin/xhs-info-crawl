@@ -104,3 +104,66 @@ def test_reset_pacer_clears_timeline():
     p.acquire("acct-1")
     elapsed = time.monotonic() - t0
     assert elapsed < 0.5, f"reset 未生效（elapsed={elapsed:.3f}s）"
+
+
+def test_wait_interruptible_does_not_clobber_later_reservation():
+    """wait_interruptible 醒来后不能把后续线程已预约的槽位覆盖回过去。
+
+    防御性不变量（2026-11-19 加固）：``wait_interruptible`` 醒来后只在
+    「没有更晚的预约」时才推进时间线，避免未来改动引入时间线回拨。
+    实测中 ``acquire`` 的 ready_at 是局部变量、不依赖 _last_request 的后续值，
+    所以当前实现未观察到实际塌缩 —— 但这里的断言锁住「时间线不回拨」这个
+    不变量，防止回归。
+    """
+    import threading
+
+    pacer = GlobalRequestPacer(min_interval=0.3, max_interval=0.3, jitter=0.0)
+    pacer.reset()
+    sent: list[float] = []
+    barrier = threading.Barrier(2)
+
+    def dom_call():
+        barrier.wait()
+        pacer.wait_interruptible("acct-dom")
+        sent.append(time.monotonic())
+
+    def api_call():
+        barrier.wait()
+        time.sleep(0.05)  # 确保 dom 先拿到第一个槽位
+        pacer.acquire("acct-api")
+        sent.append(time.monotonic())
+
+    th_dom = threading.Thread(target=dom_call)
+    th_api = threading.Thread(target=api_call)
+    th_dom.start()
+    th_api.start()
+    th_dom.join()
+    th_api.join()
+
+    assert len(sent) == 2
+    gap = abs(sent[0] - sent[1])
+    assert gap >= 0.25, f"两个通道的请求间隔塌缩（gap={gap:.3f}s）"
+
+    # 时间线不得回拨：等待结束后 _last_request 必须 >= 实际发出时刻
+    assert pacer._last_request >= max(sent) - 0.01, (
+        "节拍时间线被回拨，后续请求间隔会塌缩"
+    )
+
+
+def test_wait_interruptible_keeps_single_timeline_across_threads():
+    """并发调用 wait_interruptible 也必须严格排队。"""
+    import threading
+
+    pacer = GlobalRequestPacer(min_interval=0.2, max_interval=0.2, jitter=0.0)
+    pacer.reset()
+    t0 = time.monotonic()
+    threads = [
+        threading.Thread(target=pacer.wait_interruptible, args=(f"acct-{i}",))
+        for i in range(4)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    elapsed = time.monotonic() - t0
+    assert elapsed >= 0.6, f"并发 wait_interruptible 未排队（elapsed={elapsed:.3f}s）"

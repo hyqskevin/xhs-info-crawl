@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from datetime import datetime, timedelta
 from typing import Callable
 
@@ -74,42 +75,58 @@ def write_heartbeat(
     task_id: int,
     run_token: str | None,
     session_factory: Callable | None = None,
+    retries: int = 3,
 ) -> bool:
     """写一条任务心跳（upsert）。
 
     返回 True 表示写入成功。心跳写入失败**绝不能**影响任务本身执行，
     因此内部吞掉所有异常，只记录日志。
+
+    2026-11-19：加重试。心跳是 watchdog 判定孤儿的唯一依据 —— 一次写入
+    失败就会让心跳断档 30s（若连续失败则超过 orphan 阈值 600s），导致
+    **正在正常跑的任务被误判为孤儿并被回收重跑**（2026-11-14 实测：
+    worker 日志 40 次「写心跳失败: database is locked」，任务 67 被反复回收）。
+    SQLite 已开 WAL + busy_timeout=30s，这里再加应用层重试兜底。
     """
     factory = session_factory or SessionLocal
-    db = factory()
-    try:
-        now = now_cn()
-        existing = db.get(CrawlTaskHeartbeat, task_id)
-        if existing is None:
-            db.add(
-                CrawlTaskHeartbeat(
-                    task_id=task_id,
-                    run_token=run_token,
-                    beat_at=now,
-                    updated_at=now,
-                )
-            )
-        else:
-            # run_token 变了 → 说明是另一次执行接管，刷新归属
-            existing.run_token = run_token
-            existing.beat_at = now
-            existing.updated_at = now
-        db.commit()
-        return True
-    except Exception as exc:  # noqa: BLE001 - 心跳失败不能影响抓取
-        logger.warning("写心跳失败 task_id=%s: %s", task_id, exc)
+    last_exc: Exception | None = None
+    for attempt in range(1, max(1, retries) + 1):
+        db = factory()
         try:
-            db.rollback()
-        except Exception:  # noqa: BLE001
-            pass
-        return False
-    finally:
-        db.close()
+            now = now_cn()
+            existing = db.get(CrawlTaskHeartbeat, task_id)
+            if existing is None:
+                db.add(
+                    CrawlTaskHeartbeat(
+                        task_id=task_id,
+                        run_token=run_token,
+                        beat_at=now,
+                        updated_at=now,
+                    )
+                )
+            else:
+                # run_token 变了 → 说明是另一次执行接管，刷新归属
+                existing.run_token = run_token
+                existing.beat_at = now
+                existing.updated_at = now
+            db.commit()
+            return True
+        except Exception as exc:  # noqa: BLE001 - 心跳失败不能影响抓取
+            last_exc = exc
+            try:
+                db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                db.close()
+            except Exception:  # noqa: BLE001
+                pass
+            if attempt < retries:
+                # 指数退避：0.2s / 0.4s
+                time.sleep(0.2 * attempt)
+
+    logger.warning("写心跳失败 task_id=%s: %s", task_id, last_exc)
+    return False
 
 
 def clear_heartbeat(

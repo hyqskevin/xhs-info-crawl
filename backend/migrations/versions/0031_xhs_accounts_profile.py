@@ -16,15 +16,33 @@ branch_labels = None
 depends_on = None
 
 
+def _existing_columns(bind, table: str) -> set[str]:
+    return {c["name"] for c in sa.inspect(bind).get_columns(table)}
+
+
+def _existing_indexes(bind, table: str) -> set[str]:
+    return {i["name"] for i in sa.inspect(bind).get_indexes(table)}
+
+
 def upgrade() -> None:
-    op.add_column(
-        "xhs_accounts",
-        sa.Column("profile", sa.String(length=64), nullable=True),
-    )
-    op.create_index("ix_xhs_accounts_profile", "xhs_accounts", ["profile"], unique=True)
+    # 幂等：0001 迁移用 Base.metadata.create_all 建表，用的是**当前**模型定义，
+    # 因此全新库跑 0001 时 xhs_accounts 已带 profile 列 + 唯一索引。
+    # 无保护的 add_column 会抛 "duplicate column name: profile"，导致打包版
+    # 首次启动失败（2026-11-19 实测复现）。
+    bind = op.get_bind()
+    if "profile" not in _existing_columns(bind, "xhs_accounts"):
+        op.add_column(
+            "xhs_accounts",
+            sa.Column("profile", sa.String(length=64), nullable=True),
+        )
+    if "ix_xhs_accounts_profile" not in _existing_indexes(bind, "xhs_accounts"):
+        op.create_index("ix_xhs_accounts_profile", "xhs_accounts", ["profile"], unique=True)
 
 
 def downgrade() -> None:
-    op.drop_index("ix_xhs_accounts_profile", table_name="xhs_accounts")
-    with op.batch_alter_table("xhs_accounts") as batch_op:
-        batch_op.drop_column("profile")
+    bind = op.get_bind()
+    if "ix_xhs_accounts_profile" in _existing_indexes(bind, "xhs_accounts"):
+        op.drop_index("ix_xhs_accounts_profile", table_name="xhs_accounts")
+    if "profile" in _existing_columns(bind, "xhs_accounts"):
+        with op.batch_alter_table("xhs_accounts") as batch_op:
+            batch_op.drop_column("profile")

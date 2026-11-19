@@ -152,6 +152,14 @@ class Settings(BaseSettings):
         "http://localhost:5198,http://127.0.0.1:5198,"
         "http://localhost:5199,http://127.0.0.1:5199"
     )
+    # TrustedHost 白名单(逗号分隔)——防 DNS rebinding。
+    # 2026-11-19 安全加固：只监听回环挡不住「恶意域名解析到 127.0.0.1」，
+    # 同源后恶意 JS 可读 localStorage 的 JWT 并接管本地 API。
+    # **不要填 "*"**。局域网访问需显式加本机 IP。
+    trusted_hosts: str = Field(
+        default="localhost,127.0.0.1,testserver",
+        validation_alias="TRUSTED_HOSTS",
+    )
     secret_key: str = "change-me-in-local-env"
     jwt_expire_hours: int = 24
     project_root: Path = Path(__file__).resolve().parents[3]
@@ -464,6 +472,20 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def trusted_host_list(self) -> list[str]:
+        """TrustedHostMiddleware 白名单（防 DNS rebinding）。
+
+        2026-11-19 安全加固：服务只监听 127.0.0.1，但「只监听回环」挡不住
+        DNS rebinding —— 攻击者把 evil.com 解析到 127.0.0.1，浏览器即认为同源，
+        恶意 JS 能读 localStorage 里的 JWT 并完全接管本地 API。
+
+        默认白名单覆盖本机的四种访问写法（localhost / 127.0.0.1 / 打包版
+        随机端口 / 局域网 IP 需显式配置）。**不要加 "*"**。
+        """
+        hosts = [h.strip() for h in self.trusted_hosts.split(",") if h.strip()]
+        return hosts or ["localhost", "127.0.0.1", "testserver"]
 
     @property
     def effective_database_url(self) -> str:

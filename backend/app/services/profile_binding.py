@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 
@@ -20,30 +21,81 @@ from app.core.config import Settings
 
 logger = logging.getLogger(__name__)
 
+# ── 默认 profile 查询缓存 ────────────────────────────────────────────
+# opencli_default_profile 是子进程调用（~100~500ms），而
+# crawl_task._resolve_profile_alias 在账号循环里反复调它。缓存 60s。
+_DEFAULT_PROFILE_TTL = 60.0
+_default_profile_cache: str | None = None
+_default_profile_cache_at: float | None = None
+_default_profile_cache_lock = threading.Lock()
 
-def opencli_default_profile() -> str | None:
+
+def opencli_default_profile(settings=None) -> str | None:
     """读取 opencli 的**默认** profile（contextId）。
 
-    opencli v2 把默认 profile 存在 ``~/.opencli/browser-profiles.json`` 的
-    ``defaultContextId`` 字段 —— 它是 daemon 自身的「默认连接」（通常是用户日常
-    那个 Chrome），**不是**任何账号专属。
+    默认 profile 是 daemon 自身的「默认连接」（通常是用户日常那个 Chrome），
+    **不是**任何账号专属。
 
     任何账号都不应绑到它：绑上去会 ① 串号 ② opencli 在 CDP 不可达时**静默回退**
     到默认 profile → 用户看到「任务把我的日常 Chrome 打开了」（2026-11-10 实测）。
 
-    任何异常（文件缺失 / 坏 JSON / 权限）一律返回 ``None``（降级：不拦截流程）。
+    实现：调 ``opencli profile list`` 读 JSON 信封里的 ``default: true`` 标记。
+    2026-11-19 改造：原先直读 ``~/.opencli/browser-profiles.json`` 的
+    ``defaultContextId`` 字段 —— ① 硬编码用户 home 路径违反项目路径策略
+    （test_project_internal_writes 静态扫描会拦），② opencli 升级改配置
+    格式就失效（v2 已同时用 CLI 与文件两种暴露方式，CLI 更稳）。
+
+    任何异常（opencli 不可用 / 超时 / 输出格式变）一律返回 ``None``（降级：
+    不拦截流程，仅失去「默认/专属」标记）。
+
+    ⚠️ 2026-11-19 加缓存：这是**子进程调用**（~100~500ms），而
+    ``crawl_task._resolve_profile_alias`` 在账号循环里会反复调它 →
+    每个账号都付一次子进程代价。且单元测试里会触发真实外部调用（污染
+    测试、拖慢全量跑）。默认 profile 极少变更 → 缓存 60s。
     """
-    try:
-        cfg_path = os.path.join(os.path.expanduser("~"), ".opencli", "browser-profiles.json")
-        if not os.path.isfile(cfg_path):
+    global _default_profile_cache, _default_profile_cache_at
+
+    now = time.monotonic()
+    if _default_profile_cache_at is not None and (now - _default_profile_cache_at) < _DEFAULT_PROFILE_TTL:
+        return _default_profile_cache
+
+    from app.core.config import get_settings
+
+    if settings is None:
+        try:
+            settings = get_settings()
+        except Exception:  # pragma: no cover - 配置不可用时降级
             return None
-        with open(cfg_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict):
-            return data.get("defaultContextId") or None
-    except Exception as exc:  # pragma: no cover - 防御：文件缺失/坏 JSON 不阻断
-        logger.warning("opencli_default_profile read failed: %s", exc)
-    return None
+
+    bin_path = (getattr(settings, "opencli_bin", None) or "opencli").strip() or "opencli"
+    try:
+        proc = subprocess.run(
+            [bin_path, "profile", "list"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except Exception as exc:  # pragma: no cover - opencli 不可用时降级
+        logger.warning("opencli_default_profile 调用失败: %s", exc)
+        return None
+
+    result: str | None = None
+    for p in parse_profile_list(proc.stdout or ""):
+        if p.default:
+            result = p.context_id
+            break
+
+    with _default_profile_cache_lock:
+        _default_profile_cache = result
+        _default_profile_cache_at = time.monotonic()
+    return result
+
+
+def clear_default_profile_cache() -> None:
+    """清空默认 profile 缓存（opencli profile use 切换默认后调用）。"""
+    global _default_profile_cache, _default_profile_cache_at
+    with _default_profile_cache_lock:
+        _default_profile_cache = None
+        _default_profile_cache_at = None
+
 
 # opencli profile list 行格式（v1.8.5）：
 #   "  jjm94buu default — connected v1.0.24"      → ctx=jjm94buu, alias=default

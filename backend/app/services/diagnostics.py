@@ -30,28 +30,21 @@ def _iso_now() -> str:
     return now_cn().isoformat()
 
 
-def opencli_default_profile() -> str | None:
+def opencli_default_profile(settings: Settings | None = None) -> str | None:
     """读取 opencli 默认 profile（contextId）。
 
-    opencli v2 把默认 profile 存在 ``~/.opencli/browser-profiles.json`` 的
-    ``defaultContextId`` 字段；该 profile 是 daemon 自身的「默认连接」，
-    并非某账号专属。仪表盘据此把账号绑定的 profile 标为「默认/专属」，
-    提示用户把默认 profile 改绑到专属 profile，避免串号与静默回退。
+    默认 profile 是 daemon 自身的「默认连接」，并非某账号专属。仪表盘据此把
+    账号绑定的 profile 标为「默认/专属」，提示用户把默认 profile 改绑到
+    专属 profile，避免串号与静默回退。
 
-    任何异常（文件缺失、格式错、权限）一律返回 ``None``（降级：不标记默认，
-    不影响其余诊断）。
+    2026-11-19：改为复用 ``profile_binding.opencli_default_profile``（单一实现，
+    避免两处漂移）。原先这里另有一份直读 ``~/.opencli/browser-profiles.json``
+    的实现 —— 硬编码用户 home 路径违反项目路径策略，且 opencli 升级改配置
+    格式就失效。
     """
-    try:
-        cfg_path = os.path.join(os.path.expanduser("~"), ".opencli", "browser-profiles.json")
-        if not os.path.isfile(cfg_path):
-            return None
-        with open(cfg_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict):
-            return data.get("defaultContextId") or None
-    except Exception as exc:  # pragma: no cover - 防御：文件缺失/坏 JSON 不阻断诊断
-        logger.warning("opencli_default_profile read failed: %s", exc)
-    return None
+    from app.services.profile_binding import opencli_default_profile as _impl
+
+    return _impl(settings)
 
 
 def _safe_version(bin_path: str, timeout: float = 5.0) -> str | None:

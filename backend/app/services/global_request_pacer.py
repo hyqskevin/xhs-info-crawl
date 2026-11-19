@@ -147,8 +147,14 @@ class GlobalRequestPacer:
             if guard is not None:
                 guard()
             time.sleep(min(0.2, remaining))
+        # ⚠️ 2026-11-19 修复：原先这里无条件 `self._last_request = time.monotonic()`，
+        # 会把**后续线程已预约的槽位覆盖掉** —— 场景：线程 A 预约 t=0 发，
+        # 线程 B 预约 t=3 发（B 的 ready_at 已写入时间线），A 先醒来 → 把
+        # 时间线拨回 t≈0 → B 也被允许在 t≈0 发 → 实际间隔塌缩。
+        # 正确做法：只在「没有更晚的预约」时才推进时间线。
         with self._lock:
-            self._last_request = time.monotonic()
+            if self._last_request <= ready_at:
+                self._last_request = time.monotonic()
         return delay
 
     def reset(self) -> None:

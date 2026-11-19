@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -43,6 +44,18 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
     default_response_class=CnJsonResponse,
+)
+# ─── TrustedHost：防 DNS rebinding ──────────────────────────────────
+# 2026-11-19 安全加固。本服务只监听 127.0.0.1，但「只监听回环」**挡不住**
+# DNS rebinding：攻击者把 evil.com 的 DNS 解析到 127.0.0.1，浏览器就认为
+# evil.com 与 http://127.0.0.1:8000 同源 → 恶意 JS 能读到前端
+# localStorage 里的 JWT → 完全接管本地 API（可发起抓取、改配置、读数据）。
+#
+# CORS 挡不住这个：同源请求根本不触发 CORS 预检。
+# TrustedHostMiddleware 在 Host 头不匹配白名单时直接 400，是最直接的防线。
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=settings.trusted_host_list,
 )
 app.add_middleware(
     CORSMiddleware,
