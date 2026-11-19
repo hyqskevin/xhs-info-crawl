@@ -20,6 +20,7 @@ import json
 import logging
 import random
 import re
+import threading
 import time
 from typing import Any
 from urllib.parse import quote
@@ -84,7 +85,16 @@ def _parse_xsec_note_id(url: str) -> tuple[str, str, str] | None:
 
 
 class XhsApiClient:
-    """轻量小红书内部接口客户端（同步 httpx，与 Celery worker 模型一致）。"""
+    """轻量小红书内部接口客户端（同步 httpx，与 Celery worker 模型一致）。
+
+    2026-11-19 拟人化加固（P0）：
+    - **UA 一致性**：签名指纹（x-s-common 生成链）用的 UA 与 HTTP 头 UA 必须是
+      同一个字符串 —— 即凭据导出时账号浏览器的真实 UA。此前 HTTP 头用真实 UA、
+      xhshow 内部指纹用写死的 Windows Edge UA，服务端交叉比对即穿帮。
+    - **有状态签名**：每个账号持有一个 xhshow SessionManager（sequence /
+      page_load_timestamp 随请求演化），签名呈现「同一浏览会话连续操作」的
+      状态连续性，而非每次冷启动新页面。
+    """
 
     def __init__(
         self,
@@ -100,6 +110,11 @@ class XhsApiClient:
         self._timeout = timeout
         # 账号标识：节拍器按账号维度做退避放大（被风控账号自动放慢）
         self._account = account_key
+        # 签名器：单例 + 注入与 HTTP 头一致的 UA（P0 修复核心）
+        self._signer = self._build_signer()
+        # 会话状态：签名内部 sequence/window_props 随请求演化（P0 修复核心）
+        self._session_lock = threading.Lock()
+        self._sign_session = self._build_sign_session()
         self._client = httpx.Client(
             base_url=XHS_HOST,
             timeout=timeout,
@@ -112,6 +127,29 @@ class XhsApiClient:
                 "Cookie": self._cookie_header,
             },
         )
+
+    # ── 签名器构造 ────────────────────────────────────────────────
+
+    def _build_signer(self):
+        """构造与请求 UA 一致的 xhshow 签名器；xhshow 缺失时返回 None。"""
+        try:
+            from xhshow import Xhshow
+            from xhshow.config import CryptoConfig
+        except ImportError:
+            return None
+        # 关键：PUBLIC_USERAGENT 是 x-s-common 指纹生成链的 UA 来源
+        # （fingerprint.generate(user_agent=config.PUBLIC_USERAGENT) → fp["x1"]）。
+        # 必须与 HTTP 头 User-Agent 逐字节一致，否则服务端头/指纹交叉校验穿帮。
+        cfg = CryptoConfig().with_overrides(PUBLIC_USERAGENT=self._ua)
+        return Xhshow(cfg)
+
+    def _build_sign_session(self):
+        """构造签名会话状态管理器；xhshow 缺失时返回 None（退化为无状态签名）。"""
+        try:
+            from xhshow.session import SessionManager
+        except ImportError:
+            return None
+        return SessionManager()
 
     def close(self) -> None:
         try:
@@ -126,18 +164,33 @@ class XhsApiClient:
     # ── 签名与请求 ────────────────────────────────────────────────
 
     def _sign_headers(self, uri: str, data: dict | None, method: str) -> dict[str, str]:
-        try:
-            from xhshow import Xhshow
-        except ImportError as exc:
-            raise XhsApiError(
-                "缺少 xhshow 依赖（小红书 API 签名需要），请 uv add xhshow"
-            ) from exc
-        cli = Xhshow()
+        # 2026-11-19（P0）：改为实例级签名器 + 会话状态。
+        # - self._signer：构造时注入与 HTTP 头一致的 UA（CryptoConfig.PUBLIC_USERAGENT）
+        # - self._sign_session：SessionManager 让 X-S 内部 sequence/page_load
+        #   状态随请求演化（模拟同一浏览会话），签名不再每次冷启动。
+        #   SessionManager 非线程安全 → 调用侧已由节拍器串行化，这里仍加锁兜底。
+        # - xhshow 缺失时保持旧报错语义（延迟到真正签名才报，构造不炸）。
+        if self._signer is None:
+            try:
+                from xhshow import Xhshow  # noqa: F401
+            except ImportError as exc:
+                raise XhsApiError(
+                    "缺少 xhshow 依赖（小红书 API 签名需要），请 uv add xhshow"
+                ) from exc
+            # 理论不可达：_signer 只在 ImportError 时为 None
+            raise XhsApiError("签名器初始化失败（xhshow 构造异常）")
         payload = data or {}
-        if method.upper() == "POST":
-            h = cli.sign_headers_post(uri=uri, cookies=self._cookie_header, payload=payload)
-        else:
-            h = cli.sign_headers_get(uri=uri, cookies=self._cookie_header, params=payload)
+        with self._session_lock:
+            if method.upper() == "POST":
+                h = self._signer.sign_headers_post(
+                    uri=uri, cookies=self._cookie_header, payload=payload,
+                    session=self._sign_session,
+                )
+            else:
+                h = self._signer.sign_headers_get(
+                    uri=uri, cookies=self._cookie_header, params=payload,
+                    session=self._sign_session,
+                )
         return {
             "X-S": h.get("x-s", ""),
             "X-T": h.get("x-t", ""),
