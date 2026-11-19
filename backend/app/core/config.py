@@ -268,6 +268,19 @@ class Settings(BaseSettings):
     # 次 → 倍率回落。换账号时重置（登出=新 cookie=新风险状态）。
     rate_limit_backoff_factor: float = 1.5
     rate_limit_backoff_max_factor: float = 8.0
+    # ─── 全局出站节拍器（2026-11-19 新增）─────────────────────────────
+    # 背景：11-17 任务 74 被小红书风控（success=0 / 160 篇一篇没抓到）。
+    # 现场日志：20:09:21~20:09:25 五秒内连发 18 个 user_posted，间隔 0~1 秒。
+    # 根因是**限速覆盖不全** —— 原有三套节流器都挂在具体调用点上，
+    # 存在三个漏口：
+    #   ① 博主遍历路径（user_posted）完全没有节流（只有关键词搜索有限速）
+    #   ② 限速器是 per-account 维度 → 多账号时总速率 = 账号数 × 单账号速率
+    #   ③ CompositeAdapter 双通道并行 → 同一次请求被放大成两次
+    # 本节配置的是**进程级全局**节拍器：API 通道与 DOM 通道共享同一条速率线，
+    # 从物理上消除上面三个漏口。
+    global_pacer_min_interval_seconds: float = 2.5
+    global_pacer_max_interval_seconds: float = 6.0
+    global_pacer_jitter_seconds: float = 1.0
     rate_limit_backoff_recover_after: int = 3
     # ─── 图片下载节流（2026-11-10 新增）──────────────────────────────
     # 背景：原先只有「笔记详情」有节流，一篇 20 图的笔记会把 20 个图片请求
@@ -287,7 +300,14 @@ class Settings(BaseSettings):
     # False = 串行（API 失败才回退 DOM，等于旧行为）。
     # 注：只有 DOM 通道启 opencli 子进程，API 通道是纯 httpx，
     # 不存在两个 opencli 并发抢 npm symlink 的竞态（实测会 EEXIST 失败）。
-    parallel_channels_enabled: bool = Field(True, validation_alias="PARALLEL_CHANNELS_ENABLED")
+    #
+    # 2026-11-19：**默认改为 False**。
+    # 起因：11-17 任务 74 被风控 —— 每次业务请求被双通道并发放大成两次，
+    # 与「per-account 限速器叠加」共同把实际速率推到风控阈值之上。
+    # 全局节拍器已让两条通道共享同一条速率线，但双通道并发仍会多发
+    # 一倍请求量，且 DOM 通道的浏览器行为（滚动/下拉）本身也计入风控画像。
+    # 串行模式：API 成功就不跑 DOM，失败才回退 —— 请求量减半。
+    parallel_channels_enabled: bool = Field(False, validation_alias="PARALLEL_CHANNELS_ENABLED")
     # 图片下载通道："adapter" = 跟随当前适配器（API 优先，回退 opencli）；"opencli" = 强制 opencli
     image_download_channel: str = Field("adapter", validation_alias="IMAGE_DOWNLOAD_CHANNEL")
     # ─── 抖音采集（2026-11-05 扩充） ───

@@ -644,6 +644,19 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
         #   —— 被风控的账号，搜索和下载都要一起放慢；换账号时重置。
         backoff = build_backoff(settings)
         download_limiter = build_limiter(settings, backoff=backoff)
+        # 2026-11-19：全局出站节拍器（进程级单例）。
+        # API 通道与 DOM 通道共享同一条速率线 —— 这是堵住「多账号叠加」
+        # 与「双通道并行翻倍」两个漏口的关键。
+        # 每个任务开始时重置时间线，避免上一任务的尾迹影响本任务首请求。
+        from app.services.global_request_pacer import configure_pacer, reset_pacer
+        configure_pacer(
+            min_interval=settings.global_pacer_min_interval_seconds,
+            max_interval=settings.global_pacer_max_interval_seconds,
+            jitter=settings.global_pacer_jitter_seconds,
+            backoff=backoff,
+        )
+        reset_pacer()
+
         def _threadsafe_assert_active(task_id: int, run_token: str, stop_event) -> None:
             """线程安全地校验任务仍在执行。
 

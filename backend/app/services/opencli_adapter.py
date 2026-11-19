@@ -18,6 +18,7 @@ from app.services.crawler import (
     BrowserProfileNotConnected,
     is_verification_required,
 )
+from app.services.global_request_pacer import get_pacer
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +279,13 @@ class OpenCLIAdapter:
         # 起因：11-17 任务 74 被风控（博主遍历 5 秒连发 18 个请求）。
         # 不加这一层时，CompositeAdapter 的双通道并行会把每次请求翻倍。
         #
+        # ⚠️ 此处**刻意不传 guard**：执行栅栏（_assert_execution_active）的调用点
+        # 是「进程 spawn 前」与「注册后」两处，构成一个固定契约
+        # （见 test_opencli_execution_fence.py 的 checks == 2 断言）。
+        # 节拍等待里再插一次会破坏该契约。
+        # stop 的及时性由后续的栅栏检查兜底：等待期间收到 stop →
+        # 进程 spawn 后立即被 SIGTERM，最多多等一个节拍周期。
+        get_pacer().wait_interruptible(self.session)
         effective_timeout = timeout if timeout is not None else self._command_timeout()
         # 构造完整命令：profile_alias 已设 → 在子命令前插 ['--profile', <alias>]
         cmd: list[str] = [self._bin]

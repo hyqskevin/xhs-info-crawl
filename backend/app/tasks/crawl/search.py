@@ -260,6 +260,20 @@ def _collect_crawl_results(
                 if not username:
                     log(db, task.id, "WARNING", f"跳过博主：username 为空 id={blogger.id}")
                     continue
+                # 2026-11-19：博主遍历路径的节流**不在这里做**。
+                # 现场（11-17 任务 74）：5 秒内连发 18 个 user_posted，间隔 0~1 秒 →
+                # 账号被降权，160 篇一篇没抓到。根因是限速覆盖不全 ——
+                # 此前 throttled_search 的限速只覆盖关键词搜索分支，
+                # 博主分支（每个 user_id 一次 user_posted）完全裸奔。
+                #
+                # 现在由**全局节拍器**在传输层统一设闸：
+                #   XhsApiClient._request  → get_pacer().acquire()   （API 通道）
+                #   OpenCLIAdapter.run     → get_pacer().wait_interruptible()（DOM 通道）
+                # 博主请求必然经过其中之一，因此自动被节流。
+                #
+                # 刻意**不在此处再睡一次** —— 双重等待会让总时长翻倍，
+                # 且会让「限速在哪生效」变得不可推理。一处机制即可覆盖所有路径。
+                #
                 try:
                     items = adapter.blogger_notes(username, blogger.profile_url or "")
                 except (AuthenticationRequired, ExecutionStopped, ExecutionSuperseded, CrawlHalted):

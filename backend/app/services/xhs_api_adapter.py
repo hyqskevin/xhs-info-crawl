@@ -108,6 +108,8 @@ class XhsApiAdapter:
         self._client = XhsApiClient(
             cookies=creds["cookies"],
             user_agent=creds.get("user_agent") or "",
+            # 2026-11-19：账号标识传给客户端，供全局节拍器做退避维度
+            account_key=self.session,
         )
         return self._client
 

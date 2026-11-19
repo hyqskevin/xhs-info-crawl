@@ -28,6 +28,7 @@ import httpx
 
 from app.services.api_credentials import cookie_header
 from app.services.crawler import AuthenticationRequired, OpenCLIError
+from app.services.global_request_pacer import get_pacer
 
 logger = logging.getLogger(__name__)
 
@@ -90,12 +91,15 @@ class XhsApiClient:
         cookies: list[dict],
         user_agent: str = "",
         timeout: float = 15.0,
+        account_key: str = "default",
     ) -> None:
         self._cookie_header = cookie_header(cookies)
         m = re.search(r"a1=([^;]+)", self._cookie_header)
         self._a1 = m.group(1) if m else ""
         self._ua = user_agent or _default_ua()
         self._timeout = timeout
+        # 账号标识：节拍器按账号维度做退避放大（被风控账号自动放慢）
+        self._account = account_key
         self._client = httpx.Client(
             base_url=XHS_HOST,
             timeout=timeout,
@@ -114,6 +118,10 @@ class XhsApiClient:
             self._client.close()
         except Exception:  # noqa: BLE001
             pass
+
+    def _account_key(self) -> str:
+        """账号标识（供节拍器做退避维度）。"""
+        return getattr(self, "_account", "default")
 
     # ── 签名与请求 ────────────────────────────────────────────────
 
@@ -152,6 +160,11 @@ class XhsApiClient:
 
     def _request(self, method: str, uri: str, data: dict | None = None) -> dict:
         headers = self._sign_headers(uri, data, method)
+        # 2026-11-19：全局出站节拍器。所有 API 通道请求在此排队，
+        # 与 DOM 通道（opencli）共享同一条速率线。
+        # 起因：11-17 任务 74 被风控 —— 博主遍历路径（user_posted）
+        # 5 秒内连发 18 个请求，间隔 0~1 秒。
+        get_pacer().acquire(self._account_key())
         try:
             if method.upper() == "POST":
                 resp = self._client.post(uri, json=data, headers=headers)
