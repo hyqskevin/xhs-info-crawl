@@ -177,6 +177,8 @@ let pollLastTaskTimer: ReturnType<typeof setInterval> | undefined
 let pollStatsTimer: ReturnType<typeof setInterval> | undefined
 let diagRefreshTimer: ReturnType<typeof setInterval> | undefined
 const form = reactive({
+  // 2026-11-26：手动任务平台切换。后端 CrawlIn.platform 已支持，前端此前没暴露。
+  platform: 'xhs' as 'xhs' | 'douyin',
   city: '',
   keyword_source: 'custom' as 'custom' | 'groups',
   keyword_group_ids: [] as number[],
@@ -438,6 +440,7 @@ async function start() {
   try {
     const payload: Record<string, any> = {
       type: 'mixed',
+      platform: form.platform,  // 2026-11-26：平台字段透传到 task.params.platform
       city: form.city,  // 空字符串 = 不限城市
       recent_filter: form.recent_filter,
     }
@@ -683,6 +686,13 @@ onUnmounted(() => {
       <template #header><div class="card-title"><ElIcon><VideoPlay /></ElIcon><strong>发起抓取</strong></div></template>
       <ElForm label-position="top">
         <div class="crawl-grid">
+          <!-- Row 0: 平台（2026-11-26 新增）-->
+          <ElFormItem label="采集平台" class="grid-row-1">
+            <ElRadioGroup v-model="form.platform">
+              <ElRadioButton value="xhs">小红书</ElRadioButton>
+              <ElRadioButton value="douyin">抖音</ElRadioButton>
+            </ElRadioGroup>
+          </ElFormItem>
           <!-- Row 1: 城市 + 时间范围 -->
           <ElFormItem label="城市" class="grid-row-1">
             <ElSelect v-model="form.city" clearable placeholder="不限城市">

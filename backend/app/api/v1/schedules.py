@@ -28,6 +28,9 @@ RecentFilter = Literal["不限", "一天内", "一周内", "半年内"]
 
 class ScheduleIn(BaseModel):
     name: str = Field(min_length=1, max_length=128)
+    # 2026-11-26：定时任务平台字段，写入 scheduled_crawls.platform，
+    # dispatcher 触发时透传到 task.params.platform（run_crawl 据此过滤账号）。
+    platform: Literal['xhs', 'douyin'] = 'xhs'
     day_of_week: int = Field(ge=1, le=8)  # ISO 1-7=周一至周日，8=每天
     hour: int = Field(ge=0, le=23)
     minute: int = Field(ge=0, le=59)
@@ -97,6 +100,7 @@ def _dump(db: Session, schedule: ScheduledCrawl, with_last_task: bool = False) -
         "id": schedule.id,
         "name": schedule.name,
         "enabled": schedule.enabled,
+        "platform": getattr(schedule, "platform", "xhs") or "xhs",
         "day_of_week": schedule.day_of_week,
         "hour": schedule.hour,
         "minute": schedule.minute,
@@ -141,6 +145,7 @@ def create_schedule(payload: ScheduleIn, _: Admin, db: DB) -> dict:
     schedule = ScheduledCrawl(
         name=payload.name,
         enabled=payload.enabled,
+        platform=payload.platform,
         day_of_week=payload.day_of_week,
         hour=payload.hour,
         minute=payload.minute,
@@ -167,6 +172,7 @@ def update_schedule(schedule_id: int, payload: ScheduleIn, _: Admin, db: DB) -> 
     _validate_scope(db, payload)
     schedule.name = payload.name
     schedule.enabled = payload.enabled
+    schedule.platform = payload.platform
     schedule.day_of_week = payload.day_of_week
     schedule.hour = payload.hour
     schedule.minute = payload.minute

@@ -367,6 +367,10 @@ def scheduled_dispatch(now=None) -> None:
                 "schedule_id": schedule.id,
                 "schedule_name": schedule.name,
                 "fired_slot": slot,
+                # 2026-11-26：定时任务平台字段透传。run_crawl 读 task.params.platform
+                # 过滤账号（crawl_task.py:586-587）。此前 ScheduledCrawl 没有 platform
+                # 字段 → 抖音账号即使配好也无法被定时任务使用。
+                "platform": getattr(schedule, "platform", None) or "xhs",
             }
             if schedule.recent_filter:
                 params["recent_filter"] = schedule.recent_filter

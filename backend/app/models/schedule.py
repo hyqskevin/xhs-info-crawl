@@ -26,6 +26,10 @@ class ScheduledCrawl(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(128))
     enabled: Mapped[bool] = mapped_column(default=True)
+    # 2026-11-26：定时任务平台字段（xhs / douyin），默认 xhs 向后兼容存量数据。
+    # dispatcher 触发时把 schedule.platform 写入 task.params.platform，run_crawl
+    # 据此过滤账号（crawl_task.py:586-587 已有该逻辑）。
+    platform: Mapped[str] = mapped_column(String(16), default="xhs", server_default="xhs")
     day_of_week: Mapped[int] = mapped_column(Integer)  # ISO 1-7，1=周一
     hour: Mapped[int] = mapped_column(Integer)  # 0-23
     minute: Mapped[int] = mapped_column(Integer)  # 0-59

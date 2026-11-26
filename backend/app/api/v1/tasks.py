@@ -31,6 +31,10 @@ class CrawlIn(BaseModel):
     recent_filter: Literal['不限','一天内','一周内','半年内']
     blogger_ids: list[int] = []
     blogger_group_ids: list[int] = []
+    # 2026-11-26：平台字段打通。此前后端 crawl_task 已支持 task.params.platform
+    # （xhs / douyin），但 CrawlIn 没暴露 → 前端没法传，永远走默认 xhs。
+    # 默认 'xhs' 向后兼容老前端/老客户端。
+    platform: Literal['xhs', 'douyin'] = 'xhs'
 
 
 class BatchDeleteIn(BaseModel):

@@ -35,7 +35,7 @@ const form = reactive<any>({})
 function resetForm() {
   Object.keys(form).forEach((key) => delete form[key])
   Object.assign(form, {
-    name: '', day_of_week: 1, time: '09:00', city_code: '',
+    name: '', platform: 'xhs', day_of_week: 1, time: '09:00', city_code: '',
     keyword_group_ids: [], blogger_group_ids: [], recent_filter: null, enabled: true,
     consecutive_fail_limit: null, retry_interval_minutes: null,
     min_likes: 0, min_favorites: 0,
@@ -67,6 +67,7 @@ function openEdit(row: any) {
   resetForm()
   Object.assign(form, {
     name: row.name,
+    platform: row.platform || 'xhs',  // 2026-11-26：编辑时回填平台
     day_of_week: row.day_of_week,
     time: `${pad(row.hour)}:${pad(row.minute)}`,
     city_code: row.city_code,
@@ -99,6 +100,7 @@ async function save() {
   const [hour, minute] = timeText.split(':').map((part: string) => Number(part) || 0)
   const payload = {
     name: form.name.trim(),
+    platform: form.platform || 'xhs',  // 2026-11-26：定时任务平台字段
     day_of_week: form.day_of_week,
     hour,
     minute,
@@ -184,6 +186,13 @@ onMounted(load)
     <template v-if="tab === 'schedules'">
       <ElTable :data="rows">
         <ElTableColumn prop="name" label="名称" min-width="150" />
+        <ElTableColumn label="平台" width="90">
+          <template #default="scope">
+            <ElTag :type="scope.row.platform === 'douyin' ? 'warning' : 'success'">
+              {{ scope.row.platform === 'douyin' ? '抖音' : '小红书' }}
+            </ElTag>
+          </template>
+        </ElTableColumn>
         <ElTableColumn label="周期" width="130">
           <template #default="scope">每{{ weekdayLabel(scope.row.day_of_week) }} {{ pad(scope.row.hour) }}:{{ pad(scope.row.minute) }}</template>
         </ElTableColumn>
@@ -287,6 +296,13 @@ onMounted(load)
       <ElForm label-width="100px">
         <ElFormItem label="名称">
           <ElInput v-model="form.name" placeholder="例如：每周一早上" aria-label="定时任务名称" />
+        </ElFormItem>
+        <ElFormItem label="采集平台">
+          <ElRadioGroup v-model="form.platform">
+            <ElRadioButton value="xhs">小红书</ElRadioButton>
+            <ElRadioButton value="douyin">抖音</ElRadioButton>
+          </ElRadioGroup>
+          <div class="form-hint">抖音任务走 opencli douyin 命令族，账号需先在「采集账号配置」里新增 platform=抖音 的账号并扫码登录。</div>
         </ElFormItem>
         <ElFormItem label="每周">
           <ElSelect v-model="form.day_of_week" style="width: 100%">
