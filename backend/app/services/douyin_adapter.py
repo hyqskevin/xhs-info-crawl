@@ -31,6 +31,7 @@ from typing import Any, Callable
 
 from app.services.crawler import AuthenticationRequired, OpenCLIError, OpenCLITimeout
 from app.services.douyin_dom_channel import CdpDomError, DouyinDomChannel
+from app.services.global_request_pacer import get_pacer
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +102,11 @@ class DouyinAdapter:
 
         **_kwargs 吸收 OpenCLIAdapter 专属参数（enforce_execution/task_id 等），
         open_account_login 等共享路径传入时不炸。"""
+        # 2026-11-26（红线 #1 修复）：抖音通道也走全局节拍器。
+        # 此前 DouyinAdapter 自实现 run()，没有过 pacer → 抖音通道与小红书通道
+        # 不共享速率线，从同机同 IP 高频出站会被识别为机器行为。
+        # 与 OpenCLIAdapter.run 一致：不传 guard（执行栅栏契约由 spawn 前/后两处承担）。
+        get_pacer().wait_interruptible(self.session)
         cmd: list[str] = [self._bin]
         # 抖音账号一律走 CDP 端点路由，不用 --profile：
         # Browser Bridge 的 profile（xhs 账号绑定的 dapsmxcw 等）并未登录抖音，

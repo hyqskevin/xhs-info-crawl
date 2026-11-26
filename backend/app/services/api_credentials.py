@@ -254,6 +254,19 @@ def ensure_credentials(settings, session_name: str, cdp_endpoint: str | None) ->
             f"账号 {session_name!r} 无 API 凭据且无 CDP 端点，无法导出；请先走 OpenCLI 通道登录"
         )
     cookies, ua = export_cookies_via_cdp(cdp_endpoint)
+    # 2026-11-26（红线 #5 修复）：UA 重导稳定化。
+    # 背景：Chrome 升级后 /json/version 返回的 UA 变化，同一 web_session 在不同任务
+    # 里 UA 不一致 = 账号指纹漂移，风控画像上的明显异常。修复策略：重新导出 cookie 时
+    # 若旧凭据已有 UA（账号历史上用过），**保留旧 UA** 覆盖新值 —— 同账号 UA 在
+    # 整个生命周期内固定。真实用户「同一设备同一浏览器版本用几个月」才是常态。
+    # 首次导出（cached=None 或无 UA）仍用新 UA。
+    old_ua = (cached or {}).get("user_agent") or ""
+    if old_ua and old_ua != ua:
+        logger.info(
+            "api_credentials: 账号 %s 保留历史 UA（新导出的 UA 不同，按账号指纹稳定策略覆盖）",
+            session_name,
+        )
+        ua = old_ua
     save_credentials(settings, session_name, cookies, ua)
     logger.info("api_credentials: 已导出账号 %s 的 cookie（%d 条）", session_name, len(cookies))
     return load_credentials(settings, session_name) or {}

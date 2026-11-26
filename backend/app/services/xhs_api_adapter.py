@@ -38,6 +38,7 @@ from urllib.parse import quote, urlparse, parse_qs
 from app.services import api_credentials
 from app.services.api_credentials import CredentialsMissing
 from app.services.crawler import AuthenticationRequired, OpenCLIError
+from app.services.global_request_pacer import get_pacer
 from app.services.xhs_api_client import (
     SORT_TIME_DESC,
     XhsApiClient,
@@ -296,6 +297,12 @@ class XhsApiAdapter:
                 time.sleep(delay)
             for attempt in range(2):
                 try:
+                    # 2026-11-26（红线 #2 修复）：图片 CDN 下载并入全局节拍线。
+                    # 此前图间 0.8s+抖动是「图与图」的本地间隔，但**不与 API 请求共享
+                    # 速率线** —— 下载图片时会在 API 请求的间隔内插发，从服务端看
+                    # 总速率翻倍。改为每张图前过 pacer，与搜索/详情/其它出站共享
+                    # 同一条速率线。原有 img_interval 保留作为图间的额外缓冲。
+                    get_pacer().acquire(self.session)
                     with httpx.stream("GET", img_url, headers=headers, timeout=30.0, follow_redirects=True) as resp:
                         resp.raise_for_status()
                         with dest.open("wb") as f:

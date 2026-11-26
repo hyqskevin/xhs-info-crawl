@@ -865,6 +865,9 @@ class OpenCLIAdapter:
             self._warn(f"详情页下拉失败（忽略）: {exc}")
         # opencli download 异步落盘：命令返回后文件可能仍在写入（2026-09-14 任务47 实测，
         # 图片 mtime 与适配器扫描同一秒 → 扫空误报）。轮询直到数量稳定或超时。
+        # 注：下面的 time.sleep(1) 是**本地文件系统轮询**间隔，不是出站请求间隔。
+        # opencli 子进程内部对小红书的请求由 opencli 自己控制，外层只能控制
+        # 「调用 download 命令」的频率 —— 该调用已通过 run() 过全局节拍器。
         suffixes={'.jpg','.jpeg','.png','.webp','.bmp'}
         def _new_files()->list[Path]:
             return sorted(p for p in output_dir.rglob('*') if p.is_file() and p.resolve() not in before and p.suffix.lower() in suffixes)
