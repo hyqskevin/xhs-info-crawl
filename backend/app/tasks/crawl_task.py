@@ -310,7 +310,6 @@ def _restart_existing_paused_task(db, task: CrawlTask) -> None:
     run_crawl.delay(task.id, task.run_token)
 
 
-@celery_app.task(name="app.tasks.crawl_task.scheduled_dispatch")
 def _schedule_fire_time(schedule: ScheduledCrawl, day, jitter_enabled: bool) -> datetime:
     """计算 schedule 在某天的实际触发时刻。
 
@@ -330,6 +329,7 @@ def _schedule_fire_time(schedule: ScheduledCrawl, day, jitter_enabled: bool) -> 
     return fire
 
 
+@celery_app.task(name="app.tasks.crawl_task.scheduled_dispatch")
 def scheduled_dispatch(now=None) -> None:
     """每分钟由 beat 触发：匹配到点的 enabled 定时任务并创建抓取任务。
 
