@@ -222,6 +222,19 @@ class ChromePool:
         )
         self._instances[session_name] = instance
         self._wait_cdp_ready(instance)
+        # 2026-11-27：新实例启动后自动安装 Browser Bridge 扩展。
+        # 历史 bug：_launch 注释声称「装进 Default/Extensions 自动加载」，
+        # 但安装逻辑从未实现 → 新 profile 永远无扩展 → opencli 无法驱动。
+        # 正解：CDP Extensions.loadUnpacked（官方通道，写完整 Secure Preferences
+        # 注册，重启 Chrome 后持久）。
+        if self._extension_path is not None and not self._instance_has_extension(instance):
+            from app.services.opencli_extension import cdp_load_unpacked_extension
+            if not cdp_load_unpacked_extension(port, self._extension_path):
+                logger.warning(
+                    "Chrome 实例 %s（端口 %s）自动安装 Browser Bridge 扩展失败，"
+                    "opencli 可能无法驱动该实例",
+                    session_name, port,
+                )
         return instance
 
     def _instance_has_extension(self, instance: ChromeInstance) -> bool:

@@ -132,6 +132,48 @@ def cdp_has_extension(port: int, timeout: float = 2.0, extension_id: str = BROWS
     return any(str(t.get("url", "")).startswith(prefix) for t in targets if isinstance(t, dict))
 
 
+def cdp_load_unpacked_extension(port: int, extension_dir: str | Path, timeout: float = 10.0) -> bool:
+    """通过 CDP Extensions.loadUnpacked 把扩展装进运行中的 Chrome（2026-11-27）。
+
+    背景：Chrome 137+ 正式版禁用 --load-extension 命令行加载未打包扩展；
+    仅复制文件到 Default/Extensions/ 也不会被加载（Secure Preferences 需完整注册）。
+    CDP Extensions.loadUnpacked 是官方通道：加载 + 写完整 Secure Preferences 注册
+    （path 指向源目录），重启 Chrome 后仍自动加载（持久化）。
+    实测：Chrome 158 + 项目两个账号实例均一次成功。
+
+    返回 True = 扩展已加载并注册；任何异常/失败返回 False（调用方决定重建或告警）。
+    """
+    ver = _cdp_get_json(port, "/json/version", timeout=2.0)
+    if not isinstance(ver, dict):
+        return False
+    ws_url = ver.get("webSocketDebuggerUrl")
+    if not ws_url:
+        return False
+    try:
+        import json
+        import websocket  # websocket-client（项目既有依赖）
+
+        ws = websocket.create_connection(ws_url, timeout=timeout)
+        try:
+            ws.send(json.dumps({
+                "id": 1,
+                "method": "Extensions.loadUnpacked",
+                "params": {"path": str(extension_dir)},
+            }))
+            resp = json.loads(ws.recv())
+        finally:
+            ws.close()
+    except Exception as exc:  # noqa: BLE001 - 装扩展失败不阻断实例使用
+        logger.warning("CDP Extensions.loadUnpacked 失败（port=%s）：%s", port, exc)
+        return False
+    ext_id = (resp.get("result") or {}).get("id")
+    if ext_id == BROWSER_BRIDGE_EXTENSION_ID:
+        logger.info("Browser Bridge 扩展已通过 CDP 装入 port=%s", port)
+        return True
+    logger.warning("CDP loadUnpacked 返回异常（port=%s）：%s", port, str(resp)[:200])
+    return False
+
+
 def wait_browser_session_ready(
     settings: Settings,
     session_name: str,
