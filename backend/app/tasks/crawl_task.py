@@ -666,61 +666,61 @@ def _run_crawl_body(task_id: int, run_token: str, db, stop_event) -> None:
             profile_alias=default_profile_alias,
         )
     # 注册 task_id 到 adapter 让 run() 自动绑定 PID（如果 adapter 支持）
-        # 下载阶段频次控制（2026-11-09）：搜索阶段有节流，下载阶段原先没有 →
-        # 连续高频请求把账号打到小红书降权（code=-104 / SECURITY_BLOCK）。
-        from app.services.download_rate_limit import build_limiter
-        # 2026-11-10：账号级自适应退避。搜索间隔与下载间隔共用同一个退避表
-        #   —— 被风控的账号，搜索和下载都要一起放慢；换账号时重置。
-        backoff = build_backoff(settings)
-        download_limiter = build_limiter(settings, backoff=backoff)
-        # 2026-11-19：全局出站节拍器（进程级单例）。
-        # API 通道与 DOM 通道共享同一条速率线 —— 这是堵住「多账号叠加」
-        # 与「双通道并行翻倍」两个漏口的关键。
-        # 每个任务开始时重置时间线，避免上一任务的尾迹影响本任务首请求。
-        from app.services.global_request_pacer import configure_pacer, reset_pacer
-        configure_pacer(
-            min_interval=settings.global_pacer_min_interval_seconds,
-            max_interval=settings.global_pacer_max_interval_seconds,
-            jitter=settings.global_pacer_jitter_seconds,
-            backoff=backoff,
-        )
-        reset_pacer()
+    # 下载阶段频次控制（2026-11-09）：搜索阶段有节流，下载阶段原先没有 →
+    # 连续高频请求把账号打到小红书降权（code=-104 / SECURITY_BLOCK）。
+    from app.services.download_rate_limit import build_limiter
+    # 2026-11-10：账号级自适应退避。搜索间隔与下载间隔共用同一个退避表
+    #   —— 被风控的账号，搜索和下载都要一起放慢；换账号时重置。
+    backoff = build_backoff(settings)
+    download_limiter = build_limiter(settings, backoff=backoff)
+    # 2026-11-19：全局出站节拍器（进程级单例）。
+    # API 通道与 DOM 通道共享同一条速率线 —— 这是堵住「多账号叠加」
+    # 与「双通道并行翻倍」两个漏口的关键。
+    # 每个任务开始时重置时间线，避免上一任务的尾迹影响本任务首请求。
+    from app.services.global_request_pacer import configure_pacer, reset_pacer
+    configure_pacer(
+        min_interval=settings.global_pacer_min_interval_seconds,
+        max_interval=settings.global_pacer_max_interval_seconds,
+        jitter=settings.global_pacer_jitter_seconds,
+        backoff=backoff,
+    )
+    reset_pacer()
 
-        def _threadsafe_assert_active(task_id: int, run_token: str, stop_event) -> None:
-            """线程安全地校验任务仍在执行。
+    def _threadsafe_assert_active(task_id: int, run_token: str, stop_event) -> None:
+        """线程安全地校验任务仍在执行。
 
-            2026-11-09 修复：execution_guard 会被**后台 DOM 线程**调用，若沿用主线程的
-            SQLAlchemy Session（assert_execution_active(db, ...) → db.execute(...)），
-            sqlite 会报 "bad parameter or other API misuse"（跨线程复用连接）。
-            改为在调用线程内新建独立 Session 查询。
-            """
-            session = SessionLocal()
+        2026-11-09 修复：execution_guard 会被**后台 DOM 线程**调用，若沿用主线程的
+        SQLAlchemy Session（assert_execution_active(db, ...) → db.execute(...)），
+        sqlite 会报 "bad parameter or other API misuse"（跨线程复用连接）。
+        改为在调用线程内新建独立 Session 查询。
+        """
+        session = SessionLocal()
+        try:
+            assert_execution_active(session, task_id, run_token, stop_event)
+        finally:
             try:
-                assert_execution_active(session, task_id, run_token, stop_event)
-            finally:
-                try:
-                    session.close()
-                except Exception:  # noqa: BLE001
-                    pass
-        def _threadsafe_log(task_id: int, message: str) -> None:
-            """线程安全地写任务告警日志。
+                session.close()
+            except Exception:  # noqa: BLE001
+                pass
+    def _threadsafe_log(task_id: int, message: str) -> None:
+        """线程安全地写任务告警日志。
 
-            2026-11-07 修复：warning_sink 会被**后台 DOM 线程**调用，若沿用主线程的
-            SQLAlchemy Session（log(db, ...) → db.commit()），会出现跨线程共享连接：
-            sqlite 报 "This session is in 'prepared' state" /
-            "bad parameter or other API misuse"（现场：任务58 期间反复出现）。
-            改为在调用线程内新建独立 Session，用完即关。
-            """
-            session = SessionLocal()
+        2026-11-07 修复：warning_sink 会被**后台 DOM 线程**调用，若沿用主线程的
+        SQLAlchemy Session（log(db, ...) → db.commit()），会出现跨线程共享连接：
+        sqlite 报 "This session is in 'prepared' state" /
+        "bad parameter or other API misuse"（现场：任务58 期间反复出现）。
+        改为在调用线程内新建独立 Session，用完即关。
+        """
+        session = SessionLocal()
+        try:
+            log(session, task_id, "WARNING", message)
+        except Exception:  # noqa: BLE001 - 日志失败不能影响主流程
+            logging.getLogger(__name__).warning(message)
+        finally:
             try:
-                log(session, task_id, "WARNING", message)
-            except Exception:  # noqa: BLE001 - 日志失败不能影响主流程
-                logging.getLogger(__name__).warning(message)
-            finally:
-                try:
-                    session.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                session.close()
+            except Exception:  # noqa: BLE001
+                pass
     if hasattr(adapter, "bind_task"):
         adapter.bind_task(
             task.id,
