@@ -118,6 +118,9 @@ class XhsApiClient:
         self._client = httpx.Client(
             base_url=XHS_HOST,
             timeout=timeout,
+            # HTTP/2：与真实浏览器一致（xhshow 签名场景浏览器同域走 h2）。
+            # 依赖 h2 包；未安装时 httpx 自动回退 HTTP/1.1。
+            http2=True,
             headers={
                 "User-Agent": self._ua,
                 "Accept": "application/json, text/plain, */*",
@@ -125,6 +128,12 @@ class XhsApiClient:
                 "Origin": WEB_HOST,
                 "Referer": f"{WEB_HOST}/",
                 "Cookie": self._cookie_header,
+                # Chrome fetch 元数据头组（edith API 走跨域 fetch，与浏览器一致）
+                "Sec-Fetch-Dest": "empty",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Site": "same-site",
+                # Accept-Encoding 由 httpx 自动带：安装 brotli/zstandard 后
+                # 自动包含 gzip/deflate/br/zstd，与 Chrome 一致
             },
         )
 
@@ -144,12 +153,16 @@ class XhsApiClient:
         return Xhshow(cfg)
 
     def _build_sign_session(self):
-        """构造签名会话状态管理器；xhshow 缺失时返回 None（退化为无状态签名）。"""
+        """构造签名会话状态管理器；xhshow 缺失时返回 None（退化为无状态签名）。
+
+        复用 signer 的 config，保证 session 随机范围与签名器一致。
+        """
         try:
             from xhshow.session import SessionManager
         except ImportError:
             return None
-        return SessionManager()
+        cfg = self._signer.config if self._signer is not None else None
+        return SessionManager(cfg)
 
     def close(self) -> None:
         try:
@@ -309,11 +322,17 @@ class XhsApiClient:
     ) -> list[dict[str, Any]]:
         """关键词搜索。返回 items 列表（含 note_id / xsec_token / note_card）。"""
         uri = "/api/sns/web/v1/search/notes"
+        # search_id 用 xhshow 原生生成器（base36 ~21 字符，对齐前端真实格式），
+        # 不再用「毫秒时间戳+3位随机数」拼接（格式指纹可被服务端识别）
+        if self._signer is not None:
+            search_id = self._signer.get_search_id()
+        else:
+            search_id = f"{int(time.time() * 1000)}{random.randint(100, 999)}"
         data = {
             "keyword": keyword,
             "page": page,
             "page_size": page_size,
-            "search_id": f"{int(time.time() * 1000)}{random.randint(100, 999)}",
+            "search_id": search_id,
             "sort": sort,
             "note_type": note_type,
         }

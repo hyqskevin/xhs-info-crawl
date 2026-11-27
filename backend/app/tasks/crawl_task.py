@@ -20,7 +20,8 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+import hashlib
+from datetime import datetime, timedelta
 
 from app.core.timeutil import now_cn, to_cn_naive
 from types import SimpleNamespace
@@ -310,37 +311,61 @@ def _restart_existing_paused_task(db, task: CrawlTask) -> None:
 
 
 @celery_app.task(name="app.tasks.crawl_task.scheduled_dispatch")
+def _schedule_fire_time(schedule: ScheduledCrawl, day, jitter_enabled: bool) -> datetime:
+    """计算 schedule 在某天的实际触发时刻。
+
+    抖动（SCHEDULE_JITTER_ENABLED=True 时）：设定时间 + 0~14 分钟确定性偏移，
+    由 md5(schedule.id:日期) 派生 —— 同一天内固定（slot 幂等键稳定），
+    跨天变化（每天触发时刻不同，避免「每天同一分同一秒」的机器人作息）。
+    抖动不跨天：23:45 之后设定的任务越界时收敛到当天 23:59。
+    """
+    base = datetime(day.year, day.month, day.day, schedule.hour, schedule.minute, tzinfo=_DISPATCH_TZ)
+    if not jitter_enabled:
+        return base
+    digest = hashlib.md5(f"{schedule.id}:{day.isoformat()}".encode()).hexdigest()
+    jitter = int(digest[:8], 16) % 15
+    fire = base + timedelta(minutes=jitter)
+    if fire.date() != day:
+        fire = base.replace(hour=23, minute=59)
+    return fire
+
+
 def scheduled_dispatch(now=None) -> None:
     """每分钟由 beat 触发：匹配到点的 enabled 定时任务并创建抓取任务。
 
-    - slot 幂等：last_fired_slot == 当前分钟则跳过（防 beat 重启/重复 tick 重发）；
+    - slot 幂等：last_fired_slot == 当前触发 slot 则跳过（防 beat 重启/重复 tick 重发）；
+    - 触发抖动：实际触发时刻 = 设定时间 + 确定性 0~14 分钟偏移（见 _schedule_fire_time）；
     - 单任务约束：已有 PENDING/RUNNING/STOP_REQUESTED 任务时跳过本次触发
       （保守语义：定时任务不打断人工任务，与手动 crawl 的"顶替"语义刻意不同）。
     - v0.7.0+2 (spec §2) 新增 schedule 级 busy 校验:同一 schedule 已有任何活跃任务 → 跳过
       (避免 #1+#2 同分钟双发);partial unique index 0028 是 DB 层兜底。
     """
     now = (now or datetime.now(_DISPATCH_TZ)).astimezone(_DISPATCH_TZ)
-    slot = now.strftime("%Y-%m-%dT%H:%M")
+    jitter_enabled = bool(get_settings().schedule_jitter_enabled)
     db = SessionLocal()
     try:
-        # day_of_week == 8 表示"每天触发"，跳过星期匹配
-        schedules = db.scalars(
+        # day_of_week == 8 表示"每天触发"，跳过星期匹配。
+        # 触发时刻带抖动 → 不能按 hour/minute 精确过滤，拉出当天候选后逐条算 fire_time。
+        candidates = db.scalars(
             select(ScheduledCrawl).where(
                 ScheduledCrawl.enabled.is_(True),
                 (
                     (ScheduledCrawl.day_of_week == 8)
                     | (ScheduledCrawl.day_of_week == now.isoweekday())
                 ),
-                ScheduledCrawl.hour == now.hour,
-                ScheduledCrawl.minute == now.minute,
             )
         ).all()
+        schedules: list[tuple[ScheduledCrawl, str]] = []
+        for s in candidates:
+            fire = _schedule_fire_time(s, now.date(), jitter_enabled)
+            if fire <= now < fire + timedelta(minutes=1):
+                schedules.append((s, fire.strftime("%Y-%m-%dT%H:%M")))
         if not schedules:
             return
         busy = db.scalar(
             select(func.count()).select_from(CrawlTask).where(CrawlTask.status.in_(_BUSY_STATUSES))
         )
-        for schedule in schedules:
+        for schedule, slot in schedules:
             if schedule.last_fired_slot == slot:
                 continue
             if busy:

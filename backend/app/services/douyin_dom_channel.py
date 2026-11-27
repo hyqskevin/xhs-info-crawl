@@ -29,10 +29,13 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import time
 from typing import Any
 
 import httpx
+
+from app.services.global_request_pacer import get_pacer
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +112,8 @@ class DouyinDomChannel:
         import os
         import subprocess
 
+        # 每次 opencli browser 子进程调用前过全局节拍器（与 douyin_adapter.run 同一条速率线）
+        get_pacer().wait_interruptible(self.session)
         cmd = [self.opencli_bin, "browser", "--session", self.session, *args]
         env = dict(os.environ)
         env["OPENCLI_BROWSER_COMMAND_TIMEOUT"] = str(int(self.timeout))
@@ -132,9 +137,27 @@ class DouyinDomChannel:
         return data
 
     def _eval(self, js: str, url: str, wait_seconds: float = 6.0) -> Any:
-        """打开页面 → 等渲染 → eval → 返回值。"""
+        """打开页面 → 等渲染（随机抖动）→ 随机滚动 → eval → 返回值。
+
+        拟人化：
+        - 等待时长按 0.7~1.4 倍抖动（6s → 4.2~8.4s），避免固定节奏
+        - 60% 概率先做一次随机距离滚动 + 短暂停留，模拟真人浏览
+        """
         self._run(["open", url, "--window", "background"])
-        time.sleep(wait_seconds)
+        time.sleep(wait_seconds * random.uniform(0.7, 1.4))
+        if random.random() < 0.6:
+            distance = random.randint(300, 1200)
+            dwell = random.uniform(0.5, 2.0)
+            scroll_js = (
+                f"window.scrollBy({{top:{distance},behavior:'smooth'}});"
+                f"'scrolled {distance}'"
+            )
+            try:
+                self._run(["eval", scroll_js])
+                time.sleep(dwell)
+            except CdpDomError:
+                # 滚动失败不阻断主流程（页面可能已跳转/关闭）
+                pass
         raw = self._run(["eval", js])
         if isinstance(raw, dict):
             return raw.get("data")

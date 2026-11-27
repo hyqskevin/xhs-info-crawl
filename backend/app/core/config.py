@@ -316,6 +316,10 @@ class Settings(BaseSettings):
     # 一倍请求量，且 DOM 通道的浏览器行为（滚动/下拉）本身也计入风控画像。
     # 串行模式：API 成功就不跑 DOM，失败才回退 —— 请求量减半。
     parallel_channels_enabled: bool = Field(False, validation_alias="PARALLEL_CHANNELS_ENABLED")
+    # 定时任务触发抖动（2026-11-27）：每天同一分同一秒触发 = 机器人作息。
+    # 开启后实际触发时刻 = 设定时间 + 0~14 分钟确定性抖动（由 schedule.id+日期派生，
+    # 同一天内固定保证 slot 幂等，跨天变化避免固定作息）。测试默认关闭（conftest）。
+    schedule_jitter_enabled: bool = Field(True, validation_alias="SCHEDULE_JITTER_ENABLED")
     # 图片下载通道："adapter" = 跟随当前适配器（API 优先，回退 opencli）；"opencli" = 强制 opencli
     image_download_channel: str = Field("adapter", validation_alias="IMAGE_DOWNLOAD_CHANNEL")
     # ─── 抖音采集（2026-11-05 扩充） ───
