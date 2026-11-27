@@ -567,7 +567,11 @@ def open_account_login_page(settings, db: Session, account: XhsAccount) -> dict[
             db.commit()
     except Exception as exc:
         logger.warning("profile 自动建档失败（不影响登录页打开）：%s", exc)
-    return {"url": settings.xhs_login_url, "session": account.session_name, "port": instance.port}
+    # 返回与实际导航一致的登录页 URL（抖音账号此前误报小红书 URL）
+    login_url = (
+        settings.douyin_login_url if _account_platform(account) == "douyin" else settings.xhs_login_url
+    )
+    return {"url": login_url, "session": account.session_name, "port": instance.port}
 
 
 @router.post("/{account_id}/open-login")

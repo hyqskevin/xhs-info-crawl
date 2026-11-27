@@ -427,20 +427,35 @@ class DouyinAdapter:
         self._assert_execution_active()
         target = getattr(self.settings, "xhs_search_target_count", 50)
         limit = min(target, 20)  # opencli 上限 20
-        rows = self.run([
-            "douyin", "user-videos", sec_uid,
-            "--limit", str(limit), "--with_comments", "false", "-f", "json",
-        ])
         results: list[dict[str, Any]] = []
-        for row in self._rows(rows):
-            url = row.get("url") or (f"https://www.douyin.com/video/{row.get('aweme_id')}" if row.get("aweme_id") else "")
-            if not url:
-                continue
-            results.append({
-                "title": (row.get("desc") or row.get("title") or "博主视频").strip(),
-                "url": url,
-                "author": username,
-            })
+        try:
+            rows = self.run([
+                "douyin", "user-videos", sec_uid,
+                "--limit", str(limit), "--with_comments", "false", "-f", "json",
+            ])
+            for row in self._rows(rows):
+                url = row.get("url") or (f"https://www.douyin.com/video/{row.get('aweme_id')}" if row.get("aweme_id") else "")
+                if not url:
+                    continue
+                results.append({
+                    "title": (row.get("desc") or row.get("title") or "博主视频").strip(),
+                    "url": url,
+                    "author": username,
+                })
+        except Exception as exc:  # noqa: BLE001 - 快通道失败统一落 DOM 回退
+            self._warn(f"user-videos 快通道失败（{exc}），回退 DOM 通道")
+        if not results:
+            # 2026-11-27：快通道（opencli douyin user-videos）实测 EMPTY_RESULT
+            # （接口限流/失效），但 DOM 通道同账号能拿到真实视频列表。
+            # 空结果时回退 DOM（带拟人化滚动 + 全局节拍，见 douyin_dom_channel._eval）。
+            self._warn("user-videos 快通道无数据，回退 DOM 通道抓取博主主页")
+            dom_profile = f"https://www.douyin.com/user/{sec_uid}"
+            for item in self._dom.fetch_video_links(dom_profile, limit=limit):
+                results.append({
+                    "title": (item.get("title") or "博主视频").strip(),
+                    "url": item.get("url") or "",
+                    "author": username,
+                })
         return results
 
     # ── 下载 ─────────────────────────────────────────────────────
