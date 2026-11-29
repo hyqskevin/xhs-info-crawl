@@ -299,10 +299,14 @@ class Settings(BaseSettings):
     # 多账号轮询：每个账号连续抓 N 篇后主动切换到下一个账号（避免触发频率限制）
     # 仅当配置了 ≥2 个已启用账号时生效；=1 时不切换
     account_rotation_notes: int = 25
-    # ─── API-first 采集通道（2026-11-05 改造） ───
+    # ─── API-first 采集通道（2026-11-05 改造；2026-11-29 默认关闭） ───
     # True = 搜索/详情/博主笔记优先走 xhshow 签名 API（edith.xiaohongshu.com），
     #        失败自动回退 OpenCLI DOM 通道；False = 纯 OpenCLI（旧行为）。
-    api_first_enabled: bool = Field(True, validation_alias="API_FIRST_ENABLED")
+    # 2026-11-29 默认 False：账号被平台打上风控标签后 API 直连被软封
+    # （code:0 但返回空数据，xyw 探测 461「当前账号存在异常」），
+    # 浏览器 DOM 通道不受影响。API 直连代码保留（api_first_enabled=True 可恢复），
+    # 但默认不再发起任何 edith API 请求，避免持续消耗账号信用。
+    api_first_enabled: bool = Field(False, validation_alias="API_FIRST_ENABLED")
     # 双通道并行抓取（2026-11-06）：True = API 与 DOM 通道同时发起，
     # 先返回者先用、另一路后台跑完把新增结果合并进来（补漏）；
     # False = 串行（API 失败才回退 DOM，等于旧行为）。

@@ -409,6 +409,12 @@ class CompositeXhsAdapter:
         """双通道并行调度：API 立即返回结果，DOM 并行跑并合并补漏。"""
         if not self._api_enabled():
             result = self._call_single(method_name, "dom", *args, **kwargs)
+            if result is None:
+                # 2026-11-29：纯 DOM 模式下 _call_single 把异常降级为 None，
+                # 若直接返回 None，search.py 在 try 块外 len(None) → TypeError
+                # 中止整个任务（一个博主失败拖累全部）。抛 OpenCLIError 让上层
+                # 按「该博主失败」continue，与 api_first=True 时 DOM 失败语义一致。
+                raise OpenCLIError(f"{method_name}: DOM 通道调用失败（详见上方告警）")
             return result, "opencli"
 
         merge_key = self._merge_key(method_name, args, kwargs)
