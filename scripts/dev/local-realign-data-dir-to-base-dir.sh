@@ -17,7 +17,7 @@
 
 set -e
 
-DATA_HOME="/Users/<user>/Library/Application Support/com.xhs-info-crawl.local"
+DATA_HOME="${DATA_HOME:-$HOME/Library/Application Support/com.xhs-info-crawl.local}"
 DATA_DIR="$DATA_HOME/data"
 
 if [ ! -d "$DATA_HOME" ]; then
