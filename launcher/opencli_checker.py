@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -203,41 +204,86 @@ def check_opencli(timeout: float = 10.0) -> OpenCLIResult:
     output = (proc.stdout or "") + (proc.stderr or "")
     parsed = _parse_doctor_output(output)
 
-    # 兼容老版本输出
-    daemon_ok_legacy = (
-        "daemon: ok" in output.lower()
-        or "[ok] daemon" in output.lower()
-        or "everything looks good" in output.lower()
-    )
-    extension_ok_legacy = (
-        "extension: connected" in output.lower()
-        or "[ok] extension" in output.lower()
-    )
+    # ── opencli v2.x doctor 输出是纯 JSON{"ok":true,"data":{...}} ──
+    # 文本解析("daemon: ok" 等)对 JSON 无效,细粒度状态必须优先从 JSON 取。
+    # issues 字段(如 daemonStale / adapter shadows)只是提示,不影响就绪判定——
+    # daemonRunning=true + extensionConnected=true 即链路可用,版本错位不该报红。
+    doctor_json = None
+    try:
+        candidate = json.loads(proc.stdout or "")
+        if isinstance(candidate, dict) and isinstance(candidate.get("data"), dict):
+            doctor_json = candidate["data"]
+    except (ValueError, TypeError):
+        doctor_json = None
 
-    daemon_running = parsed["daemon_running"] or daemon_ok_legacy
-    extension_connected = parsed["extension_connected"] or extension_ok_legacy
+    if doctor_json is not None:
+        daemon_running = bool(doctor_json.get("daemonRunning"))
+        extension_connected = bool(doctor_json.get("extensionConnected"))
+        # 版本优先取 JSON 的 cliVersion(比正则文本抽取可靠)
+        doctor_cli_version = str(doctor_json.get("cliVersion") or "")
+        daemon_stale = bool(doctor_json.get("daemonStale"))
+        extension_profile = ""
+        profiles = doctor_json.get("profiles") or []
+        if profiles and isinstance(profiles, list):
+            extension_profile = str(profiles[0].get("contextId") or "")
+    else:
+        # 兼容老版本输出(v1.x 文本格式)
+        daemon_ok_legacy = (
+            "daemon: ok" in output.lower()
+            or "[ok] daemon" in output.lower()
+            or "everything looks good" in output.lower()
+        )
+        extension_ok_legacy = (
+            "extension: connected" in output.lower()
+            or "[ok] extension" in output.lower()
+        )
+
+        daemon_running = parsed["daemon_running"] or daemon_ok_legacy
+        extension_connected = parsed["extension_connected"] or extension_ok_legacy
+        doctor_cli_version = ""
+        daemon_stale = False
+        extension_profile = parsed["profile"] or ""
 
     if proc.returncode == 0 and (daemon_running or extension_connected):
-        # 从 opencli v1.8.5 doctor (node v24.16.0) 提取版本
-        version_match = re.search(r"opencli[^\d]*([\d.]+)", output, re.IGNORECASE)
-        version = version_match.group(1) if version_match else ""
+        # 版本提取:JSON 的 cliVersion 优先,回退正则(v1.x 文本输出)
+        version = doctor_cli_version
+        if not version:
+            version_match = re.search(r"opencli[^\d]*([\d.]+)", output, re.IGNORECASE)
+            version = version_match.group(1) if version_match else ""
 
         # 总览 ok:daemon + extension + chrome 都 OK 才算完全 ok
         ok = daemon_running and extension_connected and chrome_running
+        if ok:
+            message = "连接正常"
+            if daemon_stale:
+                message += "(daemon 版本旧于 CLI,建议在 OpenCLIApp 里重启 daemon;不影响抓取)"
+        else:
+            message = "部分组件未就绪"
         return OpenCLIResult(
             ok=ok,
             version=version,
-            message="连接正常" if ok else "部分组件未就绪",
+            message=message,
             daemon_running=daemon_running,
             daemon_port=daemon_port,
             chrome_running=chrome_running,
             chrome_path=chrome_path,
             extension_connected=extension_connected,
-            extension_profile=parsed["profile"] or "",
+            extension_profile=extension_profile,
         )
 
     stderr = proc.stderr or ""
     stdout = proc.stdout or ""
+    # v2.x JSON:JSON 解析已给出精确状态,daemon 未跑时给出与 v1.x 同款文案
+    if doctor_json is not None and not daemon_running:
+        return OpenCLIResult(
+            ok=False,
+            reason="daemon_not_running",
+            message="OpenCLIApp 未启动,请打开 OpenCLIApp 应用",
+            daemon_port=daemon_port,
+            daemon_running=False,
+            chrome_running=chrome_running,
+            chrome_path=chrome_path,
+        )
     if "daemon not running" in stderr or "daemon not running" in stdout:
         return OpenCLIResult(
             ok=False,
