@@ -29,6 +29,7 @@ from launcher.env_bootstrap import (
 )
 from launcher.inject_app_config import inject_app_config
 from launcher.port_finder import find_available_port
+from launcher.ports import STATUS_PORT_SCAN_RANGE
 from launcher.process_manager import ProcessManager
 from launcher.status_server import StatusServer
 
