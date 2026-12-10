@@ -4,12 +4,12 @@
 
 ## 1. 背景
 
-v0.7.0 引入 base dir 模式,用户 .env 写 `DATA_DIR=/Users/hanamaki_mac_mini/.xhs-info-crawl`。设计意图:backend 启动时所有数据(日志 / 定时任务 / LLM 配置 / Chrome 用户数据)都写到 `~/.xhs-info-crawl/`。
+v0.7.0 引入 base dir 模式,用户 .env 写 `DATA_DIR=/Users/<user>/.xhs-info-crawl`。设计意图:backend 启动时所有数据(日志 / 定时任务 / LLM 配置 / Chrome 用户数据)都写到 `~/.xhs-info-crawl/`。
 
 ### 1.1 现场(2026-08-23 重打 v0.7.1 后再次复现)
 
 ```
-$ ls -la /Users/hanamaki_mac_mini/.xhs-info-crawl/
+$ ls -la /Users/<user>/.xhs-info-crawl/
 drwxr-xr-x  app.db           840 notes / 3762 task_logs / 36 crawl_tasks / 3 scheduled_crawls ✓
 drwxr-xr-x  logs/            64 字节,空 ✗
 drwxr-xr-x  celery/          8月19日后无变化 ✗
@@ -37,7 +37,7 @@ launcher / .app 模式下:
 4. 所有 `data/logs/`, `data/celery/`, `data/run/`, `data/tmp/` 都写到 .app 内
 
 **结果**:
-- `notes/task_logs/crawl_tasks/scheduled_crawls` **没丢**是因为你**之前手动 alembic upgrade**时显式传了 `DATABASE_URL=sqlite:////Users/hanamaki_mac_mini/.xhs-info-crawl/app.db`,这条路径走绝对
+- `notes/task_logs/crawl_tasks/scheduled_crawls` **没丢**是因为你**之前手动 alembic upgrade**时显式传了 `DATABASE_URL=sqlite:////Users/<user>/.xhs-info-crawl/app.db`,这条路径走绝对
 - `logs/run/celery/tmp` 全丢是因为这些目录 backend 从 cwd 解析,落到 .app 内
 
 为什么用户感受"数据反复丢":

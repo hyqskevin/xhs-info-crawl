@@ -15,11 +15,11 @@
 ```
 $ curl http://127.0.0.1:8001/api/v1/settings/system-config  # admin 登录后
 { "data": {
-    "data_dir": "/Users/hanamaki_mac_mini/.xhs-info-crawl",
+    "data_dir": "/Users/<user>/.xhs-info-crawl",
     "minimax_api_key": "",       ← 空!
     "minimax_base_url": "",      ← 空!
     "minimax_model": "",         ← 空!
-    "chrome_user_data_dir": "/Users/hanamaki_mac_mini/.xhs-info-crawl/chrome-pool",
+    "chrome_user_data_dir": "/Users/<user>/.xhs-info-crawl/chrome-pool",
     ...
 }}
 ```

@@ -1,4 +1,52 @@
-# v0.6.0 - Launcher UI Hardening & Storage Base-Dir Mode
+# v0.8.0 - 抖音平台 + 采集通道/限速重构 + 安全加固 + 时区统一
+
+**Release date:** 2026-12-10
+**Predecessor:** v0.7.4 (tag 2026-08-24;v0.7.1 ~ v0.7.4 未单独出 Release)
+**范围:** v0.7.4..v0.8.0 共 93 commits(feat 22 / fix 37 / refactor 15 / docs 10 / perf 3 / chore 4)
+
+## Highlights
+
+- **抖音平台(`douyin`)** — 搜索 / 博主主页 / 笔记详情 DOM 采集全链路打通;`platform` 字段贯穿账号 / 关键词组 / 定时任务 / 笔记;抖音浏览器命令超时默认 120s;博主快通道空结果自动回退 DOM。
+- **采集通道默认全走 DOM** — `API_FIRST_ENABLED=false`(默认):不再发起小红书 edith 签名 API 直连请求,避免账号被软封(`code:0` 空数据 / xyw 探测 461);API 通道代码保留,置 `true` 可恢复。`PARALLEL_CHANNELS_ENABLED=false`(默认):串行,请求量减半。
+- **全局出站节拍器** — API 与 DOM 通道共享同一进程级速率线(`GLOBAL_PACER_MIN/MAX_INTERVAL_SECONDS`),堵住「博主遍历无节流 / per-account 限速叠加 / 双通道并发放大」三个漏口;起因是 11-17 任务 74 被风控(5 秒 18 个 `user_posted`)。
+- **下载阶段节流 + 单账号冷却 + 自适应退避** — 笔记详情 2.0s±1.5s、图片 0.8s±0.4s、单账号连续 12 篇冷却 60s;按账号维度退避(×1.5,上限 ×8),连续 3 次成功回落。
+- **拟人化** — 滚动间隔/高度随机化、定时触发 0~14 分钟确定性抖动、UA 一致性 + 有状态签名会话、HTTP/2 + br/zstd 传输层(`h2` / `brotli` / `zstandard`)。
+- **账号体系** — 多账号失效自动切换(`account_failover`)、`xhs_accounts.profile` 自动绑定、CDP 端口可编辑(9223-9322)、Chrome 实例启动时经 CDP 自动安装 Browser Bridge 扩展。
+- **稳定性** — 孤儿任务 watchdog(执行期心跳表 `crawl_task_heartbeats`,600s 无心跳判定)、搜索检查点/断点续跑(`crawl_tasks.resume_state`)、流式 OCR(每 5 篇一批,与下载重叠)、仪表盘「立即 OCR」、任务结束自动关 tab + Chrome 实例。
+- **安全加固** — TrustedHost 白名单防 DNS rebinding(`TRUSTED_HOSTS`,**不要填 `*`**)、前端 401 熔断(`VITE_AUTH_401_BREAKER_THRESHOLD=2`)、`minimax_api_key` GET 脱敏 + `is_set`、`UserCreateIn.is_admin` 默认 False。
+- **时区统一** — 全工程时间口径统一北京墙钟(东八区);迁移 0029 把存量时间归一(执行前自动备份);前端 `formatCnDateTime` 统一展示。
+- **打包版** — 修首次启动失败;升级 .app 时保留用户改过的系统 key;SQLite 并发加固;`.env` 配置源优先级 `cwd/.env > DATA_DIR/.env`。
+
+## 配置项变更(.env.example)
+
+| Key | 默认 | 说明 |
+|---|---|---|
+| `API_FIRST_ENABLED` | `false` | 是否启用小红书 API 直连通道(默认关闭,全走 DOM) |
+| `PARALLEL_CHANNELS_ENABLED` | `false` | API 与 DOM 是否并行;false = 串行,请求量减半 |
+| `GLOBAL_PACER_MIN_INTERVAL_SECONDS` | `2.5` | 全局出站最小间隔 |
+| `GLOBAL_PACER_MAX_INTERVAL_SECONDS` | `6.0` | 全局出站最大间隔 |
+| `GLOBAL_PACER_JITTER_SECONDS` | `1.0` | 全局间隔随机抖动上限 |
+| `NOTE_DETAIL_INTERVAL_SECONDS` / `_JITTER_SECONDS` | `2.0` / `1.5` | 笔记详情间隔 |
+| `NOTE_IMAGE_INTERVAL_SECONDS` / `_JITTER_SECONDS` | `0.8` / `0.4` | 图片下载间隔 |
+| `ACCOUNT_COOLDOWN_AFTER_NOTES` / `ACCOUNT_COOLDOWN_SECONDS` | `12` / `60` | 单账号连续下载上限与冷却 |
+| `TRUSTED_HOSTS` | `localhost,127.0.0.1,testserver` | Host 头白名单(防 DNS rebinding) |
+| `VITE_AUTH_401_BREAKER_THRESHOLD` | `2` | 前端 401 熔断阈值 |
+
+## 数据库迁移
+
+- 0029 存量时间统一北京墙钟(前置自动备份) → 0030 `crawl_tasks.resume_state` → 0031 `xhs_accounts.profile` → 0032 抖音平台字段 → 0033 定时任务 `min_engagement` → 0034 `crawl_task_heartbeats` → 0035 定时任务 `platform`
+- 打包版启动时自动 `alembic upgrade head`;开发环境需手动执行
+
+## 升级注意
+
+- 升级后**必须重启 worker + beat**(services / 迁移变更)
+- 迁移 0029 会改写存量时间数据(执行前自动备份 DB);从 v0.7.x 升级请先备份 `DATA_DIR`
+- 旧 `.env` 中的绝对路径(`DATA_DIR` 等)会按「路径锚定治理」归一化为绝对路径,不再随 CWD 漂移
+
+## 已知问题
+
+- 本地全量 pytest 存在与本次改动无关的历史失败(未入库的本地测试文件,基于旧实现编写;入库的 4 个测试文件 36 用例全过);前端 `DashboardView.spec.ts`(未入库)2 例因 11-26 新增 `platform` 字段断言过期而失败,非功能回归
+
 
 **Release date:** 2026-08-21
 **Predecessor:** v0.5.7 (launcher 子进程清理;v0.5.0 ~ v0.5.7 累计: 18 commits,见 git log v0.3.0..v0.5.7)

@@ -18,3 +18,13 @@ python-multipart>=0.0.9,<1
 pydantic-settings>=2.7,<3
 sqlalchemy>=2.0,<3
 uvicorn[standard]>=0.34,<1
+
+# v0.8.0: 采集通道重构新增运行时依赖(与 backend/pyproject.toml 保持同步)
+# 浏览器传输层拟人化:h2 -> HTTP/2;brotli/zstandard -> Accept-Encoding 带 br/zstd
+h2>=4,<5
+brotli>=1.1,<2
+zstandard>=0.23,<1
+# API 直连通道(默认关闭,API_FIRST_ENABLED=false):xhshow = 小红书 X-S 签名(MIT);
+# websocket-client = CDP Storage.getCookies 导出 HttpOnly cookie / 自动安装 Browser Bridge 扩展
+xhshow>=0.2.0,<0.3
+websocket-client>=1.8,<2

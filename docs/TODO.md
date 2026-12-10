@@ -79,7 +79,7 @@
     - P0 修复后用真实数据模拟（构造一条 `matched_blogger_id=1` 的笔记 + `blogger_id=1` 过滤 → 必须能查到）
     - P1 修复后 perf 测试：audit_logs 列表接口在 10w 行时 P95 < 200ms
   - 部署：worker/beat 必须重启（涉及 ORM + 任务代码）
-  - spec 位置：[2026-09-01-audit-batch-2-frontend-ux-design.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-09-01-audit-batch-2-frontend-ux-design.md)（P3 4 项合并 spec，gitignored）
+  - spec 位置：[2026-09-01-audit-batch-2-frontend-ux-design.md](docs/superpowers/specs/2026-09-01-audit-batch-2-frontend-ux-design.md)（P3 4 项合并 spec，gitignored）
 
 - [x] 周报 xlsx 下载 500：嵌入本地 .webp 封面图触发 `KeyError: '.webp'`（用户 2026-08-22 反馈"周报没法下载"）
   - 目标：
@@ -109,7 +109,7 @@
   - 部署：
     - **API 层（uvicorn）必须重启才能加载新 service 代码**；worker / beat 不需重启（与 xlsx 下载无关）；前端 Vite HMR 无依赖改动
     - 打包版 .app 内 `app/backend/app/services/report.py` 同源修改；下一次 `package-macos.sh` 自动包含。本 spec 注明：环境权限限制，本次未直接改 .app 内代码；用户走 `package-macos.sh` 重打或手动复制覆盖 .app 内对应路径后再重启 uvicorn
-  - spec：[2026-08-22-weekly-report-xlsx-webp-design.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-22-weekly-report-xlsx-webp-design.md)
+  - spec：[2026-08-22-weekly-report-xlsx-webp-design.md](docs/superpowers/specs/2026-08-22-weekly-report-xlsx-webp-design.md)
   - commit：待生成。
 
 - [x] SECURITY_BLOCK 风控快速熔断（用户 2026-08-22 反馈任务28：连续触发 xhs security 多次也没自动停，期望连续 2 次就停）
@@ -127,7 +127,7 @@
     - 测试 `backend/tests/test_blogger_circuit_breaker.py::test_blogger_success_resets_failure_counter` 适配默认阈值 2
   - 验收：`pytest tests/test_consecutive_failure_halt.py tests/test_pipeline_services.py tests/test_opencli_and_dedup_integration.py tests/test_blogger_circuit_breaker.py tests/test_crawl_task_resilience.py -q` 全绿；后端全量 1012 passed、18 failed 均为既有无关（scripts 缺失 / IAM rebind / keyword_group endpoint / scaffold 契约）
   - 部署：**worker 必须重启**（`crawler.py` / `config.py` 是服务代码，uvicorn reload 不生效）
-  - spec：[2026-08-22-security-block-fast-halt-design.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-22-security-block-fast-halt-design.md)
+  - spec：[2026-08-22-security-block-fast-halt-design.md](docs/superpowers/specs/2026-08-22-security-block-fast-halt-design.md)
   - commit：待生成。
 
 - [x] v0.7.0+9 launcher bootstrap_env 不复制用户配置 key 到 .app/.env,只写系统级 key(用户 2026-08-24 反馈"我只能改.xhs-info-crawl/.env,app 内部正常我不改,应该每次 app 启动或者更新时,我的配置不丢,数据不丢,前端页面正常获取我的数据和配置"——当前 .env.example 模板里的用户配置 key(LLM_*/API_KEY 等)被 bootstrap_env 复制到 .app/.env,v0.7.0+7 fix 让 .app/.env 后跑覆盖 DATA_DIR/.env,导致用户改 `~/.xhs-info-crawl/.env` 看不到效果)
@@ -187,7 +187,7 @@
     - ⑦LOG_DIR 不做陈旧检测——`process_manager.py::resolve_logs_dir` 已有"缺失 → DATA_DIR/logs → project_root/data/logs"三级 fallback，跟 DATA_DIR 协同即可
   - 根因（2026-08-24 现场）：
     - 数据迁移 spec 已把 `~/.xhs-info-crawl/` 拷到 `~/Library/Application Support/com.xhs-info-crawl.local/`，1.7GB 数据 + 840 notes + 2 accounts + 3 schedules + alembic_version 0028 全部到位
-    - 但 `.app/.env` 仍写 `DATA_DIR=/Users/hanamaki_mac_mini/.xhs-info-crawl`（v0.7.0+6 时代 launcher 主动写入的绝对路径）
+    - 但 `.app/.env` 仍写 `DATA_DIR=~/.xhs-info-crawl`（v0.7.0+6 时代 launcher 主动写入的绝对路径）
     - `launcher/env_bootstrap.py::resolve_data_dir` 信任 `.env` 字面值，`raw` 非空时永远走不到 `default or DEFAULT_DATA_DIR`
     - 用户若 `rm -rf ~/.xhs-info-crawl` → `.app/.env` 指向不存在路径 → backend uvicorn SQLite 连接失败 → 用户体感"迁移后 .app 起不来"
     - 用户期望"删源目录 = 走默认"，但实际行为依赖 `.env` 残留 → 这是陈旧配置语义 bug
@@ -215,9 +215,9 @@
     - `launcher/tests/test_data_dir_resolution.py` 6/6 全绿（v0.7.0+6 spec 不退步）
     - backend 既有 spec（`test_data_dir_migration_script.py` / `test_settings_load_data_dir_env.py`）不回归
     - 全量 launcher pytest 不退步（除 4 个预存在 failed 与本 spec 无关：`test_opencli_port_detector.py` 缺函数 / `test_status_server.py::test_ocr_install_triggers_download` 缺属性 / `test_main_gui.py::test_run_gui_main_thread_cleans_up_*` 缺 `uvicorn`）
-    - 现场验证：用户机器 `.app/.env` 含过期 `DATA_DIR=/Users/hanamaki_mac_mini/.xhs-info-crawl` + Application Support 路径已有 1.7GB 数据 → `rm -rf ~/.xhs-info-crawl` → 启动 .app → 启动器日志显示 warning "陈旧 DATA_DIR='/Users/.../.xhs-info-crawl' 已陈旧" → LLMConfigPanel UI 自动显示新路径 + 数据库预览 = `.../app.db` + 管理后台账号/schedule/notes 齐全 → 抓一次小抓取验证 task_logs/archive 写入新路径 → 重启 .app warning 不再触发
+    - 现场验证：用户机器 `.app/.env` 含过期 `DATA_DIR=~/.xhs-info-crawl` + Application Support 路径已有 1.7GB 数据 → `rm -rf ~/.xhs-info-crawl` → 启动 .app → 启动器日志显示 warning "陈旧 DATA_DIR='/Users/.../.xhs-info-crawl' 已陈旧" → LLMConfigPanel UI 自动显示新路径 + 数据库预览 = `.../app.db` + 管理后台账号/schedule/notes 齐全 → 抓一次小抓取验证 task_logs/archive 写入新路径 → 重启 .app warning 不再触发
   - 部署：改 launcher/env_bootstrap.py + launcher/main.py（导入 StaleDataDirFallbackError）+ launcher/pyproject.toml（deps + pytest 配置）+ Makefile（test-launcher 目标）+ launcher/tests/test_data_dir_resolution.py（适配新行为）
-  - spec：[2026-08-24-launcher-detect-stale-data-dir-and-fallback-default-design.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-24-launcher-detect-stale-data-dir-and-fallback-default-design.md)
+  - spec：[2026-08-24-launcher-detect-stale-data-dir-and-fallback-default-design.md](docs/superpowers/specs/2026-08-24-launcher-detect-stale-data-dir-and-fallback-default-design.md)
   - commit：待生成
 
 - [x] 数据目录迁移：~/.xhs-info-crawl/ → ~/Library/Application Support/com.xhs-info-crawl.local/（用户 2026-08-24 反馈"Application Support 路径是项目默认推荐，我不需要另外配置路径"——v0.5.x/v0.6.x 时代用户为规避 .app 升级丢数据，把 DATA_DIR 改为自定义 `~/.xhs-info-crawl/`；v0.7.0+6/7 已修相对路径飘数据 bug，launcher 推荐 Application Support 默认值，Time Machine 自动备份、macOS 用户隔离都比 `~/.xhs-info-crawl/` 优；用户从防御性自定义 → 迁回默认）
@@ -255,7 +255,7 @@
     - `test_project_internal_writes.py` 静态扫描绿（确认 helper 无 `/tmp` / `Path.home()`）
     - 端到端：关 .app → 跑脚本 → 所有不变量输出"✓" → 启 .app → UI 数据根目录 = `~/Library/Application Support/com.xhs-info-crawl.local` → 2 账号 / 3 schedule / 840 notes 齐全 → 触发 schedule#2 抓取 → task_logs 增长 + archive 写入新路径 → chrome-pool 复用（cookies 持续） → 回滚测试通过 → 用户确认后 `rm -rf ~/.xhs-info-crawl/`
   - 部署：本 spec 是**纯数据迁移脚本**——无 migration、无 launcher 代码改动、无 .env 改动、无 worker 重启（用户自己启 .app 时 launcher 自然读新路径）
-  - spec：[2026-08-24-migrate-data-dir-to-application-support-default-design.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-24-migrate-data-dir-to-application-support-default-design.md)
+  - spec：[2026-08-24-migrate-data-dir-to-application-support-default-design.md](docs/superpowers/specs/2026-08-24-migrate-data-dir-to-application-support-default-design.md)
   - commit：待生成
 
 - [ ] v0.7.0+1 打包版启动自动跑 alembic upgrade head（用户 2026-08-21 反馈"v0.7.0 升级后定时任务/关键词组/博主组/LLM 配置 4 个列表都没了"——首页 500：`no such column: blogger_groups.min_likes` / `keyword_groups.excluded_words_json` / `scheduled_crawls.consecutive_failures`，现场 DB `alembic_version='0025'` 但代码已 head=0027；alembic 从未被打包版启动过）
@@ -280,7 +280,7 @@
     - `test_project_internal_writes` 静态扫描绿（确认 `database.py` 无 `/tmp` / `Path.home()`）
     - 现场 `sqlite3 ~/.xhs-info-crawl/app.db "PRAGMA table_info(blogger_groups)"` 含 `min_likes` `min_favorites`；`PRAGMA table_info(scheduled_crawls)` 含 `consecutive_failures`；`SELECT version_num FROM alembic_version` = `0027`
   - 部署：用户**重启 4 个 .app**（8001/8002/8003/8004 + uvicorn）后 init_database 在 lifespan 自动跑 upgrade head —— 升 v0.7.0 → v0.7.0+1 后缺列用户不需手工跑 alembic；浏览器退出 admin 后重新登录拿新 token（含 11 条 + `*`），4 个列表全回。
-  - spec：[2026-08-21-package-startup-auto-migrate-design.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-21-package-startup-auto-migrate-design.md)
+  - spec：[2026-08-21-package-startup-auto-migrate-design.md](docs/superpowers/specs/2026-08-21-package-startup-auto-migrate-design.md)
   - commit：待生成。
 
 - [x] v0.7.0+2 同一 schedule 任意时刻只挂 1 个活跃 task，熔断重启用原 PAUSED 任务而非新建（用户 2026-08-22 反馈"为什么频繁串讲活动"+"正常应该只会有一个定时任务，不管是否熔断重试"+"因为报错暂停的定时任务，间隔重新启动时，依然启动原任务而不是新建任务"+"如果多个定时任务出错，间隔重启时是否能找到对应的是哪个中止的任务"——现场 #52+#53 同分钟双发宁波活动，retry_failed_schedules 总建新 task 无法审计，多次重启可能张冠李戴）
@@ -313,7 +313,7 @@
     - 任意 schedule 最多 1 条 `status IN ('PENDING','RUNNING','STOP_REQUESTED','PAUSED')` 的 task
     - 熔断后冷却到期只翻 PENDING，不新建 task；TaskLog 含"熔断冷却到期,自动重新启动原任务"
     - 手动 restart 同 schedule 已有 RUNNING → 409 SAME_SCHEDULE_IN_PROGRESS
-  - spec：[2026-08-22-schedule-unique-active-and-paused-restart-design.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-22-schedule-unique-active-and-paused-restart-design.md)
+  - spec：[2026-08-22-schedule-unique-active-and-paused-restart-design.md](docs/superpowers/specs/2026-08-22-schedule-unique-active-and-paused-restart-design.md)
   - commit：待生成。
 
 - [x] v0.7.0+2 系统配置页暴露熔断全局配置 `schedule_consecutive_fail_limit` / `schedule_retry_interval_minutes`（用户 2026-08-22 反馈"连续失败熔断，熔断后重启间隔(分钟)的全局配置要展示在系统配置里"——之前这俩只读 .env，运维调参得改文件重启 worker，不顺手）
@@ -333,7 +333,7 @@
     - `frontend/src/views/SettingsView.spec.ts` 新增 1 case：表单渲染 + 保存时序列化
     - `vue-tsc --noEmit`：0 errors
   - 部署：uvicorn reload + frontend dev 自动加载，无需 worker 重启（system_config 不进 worker 启动读取链路，靠运行时 .env 重读）；重启 launcher 让 .env 改动对新启动的 worker 生效
-  - spec：[2026-08-22-system-config-expose-circuit-global-design.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-22-system-config-expose-circuit-global-design.md)
+  - spec：[2026-08-22-system-config-expose-circuit-global-design.md](docs/superpowers/specs/2026-08-22-system-config-expose-circuit-global-design.md)
   - commit：待生成。
 
 - [x] v0.7.0+2 启动时幂等重绑内置组权限（用户 2026-08-22 反馈"4 个列表都没了"+ 全勾选 Administrators 21 条权限码保存失败——双重根因：①老 Administrators 组无 `*` → navPermissions 过滤顶级菜单；②system_config LLM tab 入口无权限 → "LLM 不展示"旧问题持续）
@@ -358,7 +358,7 @@
     - 全量后端 pytest：6/6 通过
     - 现场验证：重启 .app → 浏览器退出 admin → 重新登录 → 4 个列表全回（定时任务/关键词组/博主组/LLM 配置）→ Administrators 组"全勾选 21 条权限码"保存成功（无 422/权限冲突）
   - 部署：uvicorn reload 自动加载（`database.py` 走 lifespan，重启 .app 后 init_database → seed_default_iam → 自动重绑）；worker 不需重启；用户退出 admin 后重登拿新 token（含 `*` + `system:read`）
-  - spec：[2026-08-22-permission-rebind-admin-groups-design.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-22-permission-rebind-admin-groups-design.md)
+  - spec：[2026-08-22-permission-rebind-admin-groups-design.md](docs/superpowers/specs/2026-08-22-permission-rebind-admin-groups-design.md)
   - commit：待生成。
 
 - [x] v0.7.0+3 init.sh 清掉 `--python 3.11 --extra ocr` 残留 + 补 python-multipart 进 pyproject（用户 2026-08-22 反馈"python 要支持3.11以上版本，不用强制固定"+"ocr还是选装，但是打包成app后是选装额外的ocr模型，ocr的python依赖还是要打包进app里"——首次 `make init` / uvicorn 启动慢 5-15s，原因是 init.sh 残留两个 flag 触发 uv PubGrub 重建）
@@ -383,7 +383,7 @@
   - 部署：
     - 本机用户跑 `uv sync --project backend` 一次即可（uv 会自动同步 lock + 装回 python-multipart）
     - 重打 .app 时 `package-macos.sh` 用 `requirements-runtime.txt`（已含 multipart），不受 pyproject 改动影响——新装的 .app 仍含 multipart
-  - spec：[2026-08-22-init-script-stale-flags-design.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-22-init-script-stale-flags-design.md)
+  - spec：[2026-08-22-init-script-stale-flags-design.md](docs/superpowers/specs/2026-08-22-init-script-stale-flags-design.md)
   - commit：待生成。
 
 - [x] v0.6.0 .app 1.1G + 启动器 LLM 不展示 + OCR 测试 disabled 三类历史问题修复 + 防回归顶层设计文档（用户 2026-08-21 反馈"三类历史问题不够的，还有之前出现过的好多大包问题都要记录进去"）
@@ -596,7 +596,7 @@
   - 验收：迁移 `0012_seed_admin.py` 在 upgrade 时若 `users` 表为空则插入 admin 用户；密码来自环境变量 `INITIAL_ADMIN_PASSWORD`，未设置则使用 `Admin@123` 且 WARNING 提示"生产环境必须更改"；脚本幂等：若 admin 已存在则跳过。重置 db（删除数据文件后跑 alembic upgrade head）后能用默认密码登录。
   - 结果：迁移已实现并跑过真实 DB；实测 `alembic_version = 0012`，`users(1, admin, admin, 97-byte Argon2)`，Argon2.verify("Admin@123") → True。后端 316→321 passed（5 个 case：users 空 seed / 已存在跳过 / env 覆盖密码 / WARNING 日志 / downgrade 删除）。不更新 v0.2.0；累积到下个 release cycle。
 - [x] OPENCLI_BIN 入配置中心「系统配置」tab（用户 2026-08-08 反馈）
-  - 目标：opencli 不在 PATH 时只能在 `.env` 改 `OPENCLI_BIN`，期望配置中心可视化填写自定义绝对路径（已用 nvm 安装：`/Users/kevin_w/.nvm/versions/node/v22.18.0/bin/opencli`）。
+  - 目标：opencli 不在 PATH 时只能在 `.env` 改 `OPENCLI_BIN`，期望配置中心可视化填写自定义绝对路径（已用 nvm 安装：`~/.nvm/versions/node/<ver>/bin/opencli`）。
   - 验收：复用 2026-08-03 已实现的 `GET/PUT /settings/system-config` 端点，仅补 `opencli_bin` 一项（`_ENV_KEY_MAP` 与 `SystemConfigIn` 加字段）；`SettingsView.vue` 系统配置 tab 新增「抓取工具」分组（ElInput + ElTooltip "支持绝对路径，留空回退 PATH 解析"）；后端 +1 测试（PUT 写 .env + GET 回读），前端 +1 测试（input 渲染 + 保存回传 payload）；后端全量 / 前端 87+ 测试 / build 全绿；用户实操：登录 → 配置中心 → 系统配置 → 抓取工具 → 填路径 → 保存 → 仪表盘系统状态卡 opencli 探测显示 ✓。
   - 结果：spec `docs/superpowers/specs/2026-08-08-system-config-opencli-bin-design.md`；后端 `tests/test_system_config_api.py` +1 用例（PUT → 200 → .env 含 `OPENCLI_BIN=/Users/.../bin/opencli` → GET 回读）；前端 `SettingsView.spec.ts` +1 用例（input 渲染 placeholder="opencli" + setValue 后 updateSystemConfig payload 含字段）；前端全量 88 passed、build 通过；生产端点 `GET /settings/system-config` 实测返回 18 字段含 `opencli_bin`；worker / beat 已重启（PID 见 `data/logs/`）。部署：`app/api/v1/*.py` 与 `app/services/*.py` 都需重启 worker 才能让新 `OPENCLI_BIN` 在抓取流程生效。
 - [x] 城市复用 + 关键词组一对多
@@ -797,7 +797,7 @@
     - vue-tsc：0 errors
     - 本地重打验证（macOS arm64）：.app 1.1G、zip 354M、venv 1.0G（含 paddle/paddleocr/paddlex），paddle 3.3.1 + paddleocr 3.7.0 + paddlex 3.7.2，OCR 实测 init 429ms / 推理 179ms
   - 部署：用户必须**重启 worker + beat**（OCR Python 包进 venv 后 worker 也要重载模块缓存）；uvicorn --reload 已生效；alembic 无迁移；CI 打 `v0.7.0` tag 触发 release.yml 的 build-ocr-models + release job，自动产出 ocr-models zip。
-  - spec：[2026-08-21-ocr-packaging-v0.7-design.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-21-ocr-packaging-v0.7-design.md)（含 10 个改动清单 + TDD 清单 + 非范围 + 发版流程 + 风险）
+  - spec：[2026-08-21-ocr-packaging-v0.7-design.md](docs/superpowers/specs/2026-08-21-ocr-packaging-v0.7-design.md)（含 10 个改动清单 + TDD 清单 + 非范围 + 发版流程 + 风险）
   - commit：待生成。
 
 ## 阶段二：全量技术栈
@@ -845,7 +845,7 @@
     - 修订 08-22 测试 `backend/tests/test_report_xlsx_webp.py`：`test_xlsx_cover_normalizes_webp_to_png_inside_xlsx` → `test_xlsx_cover_normalizes_webp_to_jpeg_inside_xlsx`，xlsx zip media 扩展名断言 `.png` → `.jpeg/.jpg`（`.webp` 仍禁止）
     - 存量 `test_report_zip_and_xlsx.py` / `test_reports.py` / `test_project_internal_writes.py` 全绿
     - 全量：**54 passed in 84s**（12 passthrough + 4 webp + 32 zip/reports/internal_writes 回归）
-  - spec：[2026-10-24-weekly-report-xlsx-passthrough-design.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-10-24-weekly-report-xlsx-passthrough-design.md)
+  - spec：[2026-10-24-weekly-report-xlsx-passthrough-design.md](docs/superpowers/specs/2026-10-24-weekly-report-xlsx-passthrough-design.md)
   - **无需重启 worker**（改动全在 API 层 `app/services/report.py`，uvicorn --reload 自动生效）
   - 用户显式指令"找耗时长的原因，而不是修复掩盖问题"：本次遵循，通过分段计时 + 磁盘 magic bytes 采样定位到"扩展名 ≠ 真实编码"这个二次根因，未选择延长 timeout / 加重试的 workaround
 
@@ -1034,8 +1034,8 @@
     - 实施中识别 7 个后续改进点（CI job / .gitignore / PGID 测试 / race / zombie test / ROLE_PATTERNS 重构 / 串行超时优化）已记入「当前待办」
   - 验收：`PYTHONPATH=$ROOT_DIR backend/.venv/bin/python -m pytest launcher/tests/test_orphan_cleanup.py -v` 6 passed；`bash scripts/tests/test_dev_worker_script.sh` 本机 ALL PASS；端到端 fake worker 已被杀（PID 验证）
   - 部署：无需重启服务；下次启动 worker/beat 时自动生效
-  - spec：[2026-08-22-worker-cleanup-on-startup-design.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-22-worker-cleanup-on-startup-design.md)
-  - 实施计划：[2026-08-22-worker-cleanup-on-startup.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/plans/2026-08-22-worker-cleanup-on-startup.md)
+  - spec：[2026-08-22-worker-cleanup-on-startup-design.md](docs/superpowers/specs/2026-08-22-worker-cleanup-on-startup-design.md)
+  - 实施计划：[2026-08-22-worker-cleanup-on-startup.md](docs/superpowers/plans/2026-08-22-worker-cleanup-on-startup.md)
   - commits：fa7626c (pyproject) / 6e8947f + 16e5fe5 (tests) / f5be3b4 + 8cc995f (impl) / 2978c72 (scripts) / 4880d69 + 2b5a8a9 (pm) / e636bd7 (docs)
 
 - [x] **博主组 / 关键词组加最低点赞收藏过滤** (2026-08-21)
@@ -1082,7 +1082,7 @@
   - 结果：`backend/app/core/database.py` 新增 `seed_default_iam`（同时保留 `seed_default_admin` 旧名作为 alias），幂等 seed 10 条权限码（9 条具体 + 1 条 `*` 通配）+ Administrators/Viewers 两个内置组 + 绑定 + role='admin' 用户入组。
   - 验收：① `tests/test_database.py` +4 用例（seed groups / seed 10 条 + `*` / admin 入组 + 重复 seed 幂等），先红后绿；② 后端 `pytest -q` → 922 passed + 1 skipped（含 1 个 master 已有的失败用例 test_enrich_fills_profile_url_when_missing，与本任务无关）；③ 重新打包 .app（覆盖 backend/app/core/database.py），重启 → token permissions 含 `*`；④ 端点实测：`/tasks`、`/diagnostics/snapshot`、`/diagnostics/opencli`、`/settings/cities` 全部 200；⑤ 仪表盘点 opencli 检测 → 显示 `已就绪 v1.8.5`；小红书登录检测 → `未登录`；浏览器连接检测 → `不可用`（都是真实状态，非"权限不足"）。
   - 部署：仅改 backend `app/core/database.py`，**worker 必须重启**（uvicorn/celery worker 持旧 init_database）。打包版重新覆盖 backend 源码即可，venv 不变。
-  - spec：[2026-08-16-packaged-admin-permissions-design.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-16-packaged-admin-permissions-design.md)。
+  - spec：[2026-08-16-packaged-admin-permissions-design.md](docs/superpowers/specs/2026-08-16-packaged-admin-permissions-design.md)。
   - commit：待生成。
 
 - [x] 修复 30 个失败测试（12 个根因 RC1-RC12，2026-08-16 恢复全量基线）
@@ -1131,7 +1131,7 @@
 - [x] dev-*.sh 不再 source 全部 .env，配置中心改 .env 后进程自动刷新（用户 2026-08-10 反馈"又回去了"）
   - 目标：配置中心改 OPENCLI_BIN 后，仪表盘先临时生效但 uvicorn --reload 重启后又回退旧值。根因：dev-api/worker/beat/web.sh 用 `set -a; source .env` 全量注入 os.environ，pydantic_settings 优先级 `os.environ > .env`，reload 后新子进程从父进程继承旧 os.environ，.env 新值被覆盖。
   - 结果：四个 dev 脚本改为 `grep` 只读启动参数（API_HOST/API_PORT/CELERY_*/WEB_*），不 source 全部 .env；pydantic_settings 直接读 .env 文件，不受 os.environ 干扰；`update_system_config` 已有的 `os.environ` 同步 + `cache_clear` 保留，让 API 层立即生效。
-  - 验收：新增 `tests/test_dev_scripts.py` 3 用例（脚本存在 / 不 source .env / 用 grep 读参数），更新 `test_scaffold_contract.py` 旧测试从"应 source"改为"不应 source"；后端 `563 passed, 1 skipped`；实测 uvicorn 重启后 `/diagnostics/opencli` 返回 `ok: true, bin: /Users/hanamaki_mac_mini/.local/bin/opencli`，`/diagnostics/xhs-pool` 返回 `mode: daemon, daemon_running: true, extension_connected: true`。spec `docs/superpowers/specs/2026-08-10-dev-scripts-no-source-env-design.md`。
+  - 验收：新增 `tests/test_dev_scripts.py` 3 用例（脚本存在 / 不 source .env / 用 grep 读参数），更新 `test_scaffold_contract.py` 旧测试从"应 source"改为"不应 source"；后端 `563 passed, 1 skipped`；实测 uvicorn 重启后 `/diagnostics/opencli` 返回 `ok: true, bin: <opencli 绝对路径>`，`/diagnostics/xhs-pool` 返回 `mode: daemon, daemon_running: true, extension_connected: true`。spec `docs/superpowers/specs/2026-08-10-dev-scripts-no-source-env-design.md`。
   - 部署：重启 uvicorn + worker + beat 后生效。
 
 - [x] 修复同一天合法活动被误判为 `all_before_publish`（用户 2026-08-03 反馈）
@@ -1153,8 +1153,8 @@
 
 - [x] 博主层错误纳入抓取熔断（stale page identity 等 CDP 异常自动停）
   - 目标：博主抓取出现 `Page not found: ... — stale page identity` 等 OpenCLI 异常时，任务不会傻跑下去；按 `consecutive_note_failure_limit` 阈值熔断 PAUSED，提示「CDP session / 浏览器标签页可能已过期」。
-  - 验收：[crawl_task.py](file:///Users/kevin_w/Documents/github/xhs-info-crawl/backend/app/tasks/crawl_task.py) 博主循环把异常计入 `consecutive_failures`，达到阈值抛 `CrawlHalted`；成功时清零；`AuthenticationRequired`/`ExecutionStopped`/`ExecutionSuperseded` 不计入。后端 `518 passed, 1 skipped`（4 新 case：博主连续失败熔断/成功重置/`AuthenticationRequired` 不计入/阈值可配）；worker + beat 已重启（2026-08-03 09:19）。
-  - 关联 spec：[2026-07-30-blogger-circuit-breaker-design.md](file:///Users/kevin_w/Documents/github/xhs-info-crawl/docs/superpowers/specs/2026-07-30-blogger-circuit-breaker-design.md)；测试 [test_blogger_circuit_breaker.py](file:///Users/kevin_w/Documents/github/xhs-info-crawl/backend/tests/test_blogger_circuit_breaker.py)。
+  - 验收：[crawl_task.py](backend/app/tasks/crawl_task.py) 博主循环把异常计入 `consecutive_failures`，达到阈值抛 `CrawlHalted`；成功时清零；`AuthenticationRequired`/`ExecutionStopped`/`ExecutionSuperseded` 不计入。后端 `518 passed, 1 skipped`（4 新 case：博主连续失败熔断/成功重置/`AuthenticationRequired` 不计入/阈值可配）；worker + beat 已重启（2026-08-03 09:19）。
+  - 关联 spec：[2026-07-30-blogger-circuit-breaker-design.md](docs/superpowers/specs/2026-07-30-blogger-circuit-breaker-design.md)；测试 [test_blogger_circuit_breaker.py](backend/tests/test_blogger_circuit_breaker.py)。
 
 - [x] 修复仪表盘与去重审核列表候选数不一致
   - 目标：`/api/v1/dashboard/summary` 的 `pending_duplicates` 与 `/api/v1/duplicates` 列表对得上；避免悬空 pending 候选（指向已 DELETED/MERGED 推文）让前端 `Promise.all` 整体 reject 导致列表空白。

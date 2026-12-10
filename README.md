@@ -2,7 +2,7 @@
 
 A local-first system that scrapes local event information from Xiaohongshu (小红书), runs OCR + LLM extraction, and outputs Markdown / Excel reports.
 
-> 当前发版：**v0.6.0**（launcher UI hardening + 端口自适应 + 后端存储 base-dir）。详见 [`CHANGELOG`](#changelog--版本说明) 或 `git tag -l`。
+> 当前发版：**v0.8.0**（抖音平台 + 采集通道/限速重构 + 打包安全加固 + 时区统一北京墙钟）。详见 [`CHANGELOG`](#changelog--版本说明) 或 `git tag -l`。
 >
 > 终端用户（不写代码）请直接看 [`README-USER.md`](README-USER.md)：下载 `.zip` → 双击 `.app` → 浏览器登录 → 抓取 → 周报。
 
@@ -99,7 +99,7 @@ xhs-info-crawl/
 
 ---
 
-## 当前已实现的功能（v0.6.0）
+## 当前已实现的功能（v0.8.0）
 
 ✅ = 已完成
 
@@ -238,7 +238,23 @@ xhs-info-crawl/
 
 仅记录 v0.5.0 之后的关键里程碑。完整 commit 历史见 `git log`。
 
-### v0.6.0 — launcher UI hardening + 端口自适应 + 后端存储 base-dir
+### v0.8.0 — 抖音平台 + 采集通道/限速重构 + 安全加固 + 时区统一
+
+- 新增抖音平台（`douyin`）：搜索 / 博主主页 / 笔记详情 DOM 采集，`platform` 字段全链路打通（账号 / 关键词组 / 定时任务 / 笔记）
+- 采集通道重构：API 直连通道（默认关闭，`API_FIRST_ENABLED=false`，全走浏览器 DOM）+ 双通道串行/并行开关
+- 限速/拟人化：全局出站节拍器（API/DOM 共享一条速率线）、下载阶段节流 + 单账号冷却、自适应退避、滚动随机化、定时触发抖动
+- 账号体系：多账号失效自动切换（failover）、`profile` 自动绑定、CDP 端口可编辑（9223-9322）、Chrome 实例自动安装 Browser Bridge 扩展
+- 稳定性：孤儿任务 watchdog（心跳超时判定）、搜索检查点/断点续跑（`resume_state`）、流式 OCR、立即 OCR 按钮、任务结束自动关 tab/Chrome
+- 安全：TrustedHost 防 DNS rebinding、前端 401 熔断、`minimax_api_key` 脱敏返回、`is_admin` 默认 False
+- 工程统一：全工程时间口径统一北京墙钟（迁移 0029）、`.env` 配置源优先级、打包版首次启动修复、SQLite 并发加固
+- 数据库迁移 0029 → 0035（升级后自动执行）
+
+### v0.7.x — 2026-08 内部迭代
+
+- v0.7.0：OCR 依赖打包进 .app、base-dir 存储模式、`.env` 用户配置隔离到 `DATA_DIR/.env`
+- v0.7.1 ~ v0.7.4：启动器 DATA_DIR 迁移/陈旧检测、打包修复、调度配置透传（tag 已推送，未单独出 Release）
+
+
 
 - 启动器 UI 全面加固（PyWebView 主线程化 / SIGTERM 清理 / 端口自适应 / API 配置互通）
 - 后端图片存储改用 `data_dir` 相对路径，跨机器迁移不再断裂

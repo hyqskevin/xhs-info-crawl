@@ -274,11 +274,11 @@ opencli --profile acct_A xiaohongshu whoami
  - **关键**：xhs1 和 xhs2 用各自 xsec_token 抓**同一个 note** 都成功——证明 xsec_token 跟账号绑定，跨账号 token 不能用。
 - **Q2：定时任务脚本能实现账号切换主备抓取吗？**
  - **能**，opencli 没有 retry / 主备钩子，要在 Python 脚本层用 `subprocess.run + try/except + 数组遍历` 实现。
- - **实测 demo 脚本**：[scripts/dev/xhs_multi_account_crawler.py](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/scripts/dev/xhs_multi_account_crawler.py)（100 行内）。
+ - **实测 demo 脚本**：[scripts/dev/xhs_multi_account_crawler.py](scripts/dev/xhs_multi_account_crawler.py)（100 行内）。
  - **实测 2 个场景**：
  1. **正常场景**：`ACCOUNTS = [{"alias":"xhs1","priority":1},{"alias":"xhs2","priority":2}]`，xhs1 优先 → 成功搜到 5 条 → 抓前 2 条详情成功（title/likes/collects/comments/tags 全字段）。
  2. **主备切换场景**：把 xhs1 改成不存在的 alias `xhs1-broken` → search_one 返回 `(None, "exit=69 BROWSER_CONNECT")` → 跳过 → 自动尝试 xhs2 → xhs2 成功搜到 5 条。
-- **生产代码侧推荐架构**（[OpenCLIAdapter](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/backend/app/services/opencli_adapter.py) 应实现）：
+- **生产代码侧推荐架构**（[OpenCLIAdapter](backend/app/services/opencli_adapter.py) 应实现）：
  ```python
  async def run_with_failover(command_builder, *args, primary_account=None,
                               fallback_accounts=None, timeout=60):
@@ -468,7 +468,7 @@ opencli --profile acct_A xiaohongshu whoami
 
 ### 3.2 `OpenCLIAdapter` 改造
 
-在 [opencli_adapter.py](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/backend/app/services/opencli_adapter.py) 改：
+在 [opencli_adapter.py](backend/app/services/opencli_adapter.py) 改：
 
 **变更 ①：新增 `profile_alias: str | None = None` 入参**
 
@@ -496,7 +496,7 @@ def run(self, args, *, ...):
 
 **变更 ③：`check_login()` 改用 `browser <session> eval`**
 
-现状（[opencli_adapter.py:223-243](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/backend/app/services/opencli_adapter.py#L223-L243)）：
+现状（[opencli_adapter.py:223-243](backend/app/services/opencli_adapter.py#L223-L243)）：
 
 ```python
 def check_login(self, foreground: bool = False):
@@ -538,7 +538,7 @@ def check_login(self, foreground: bool = False):
 
 **实测订正**（2026-08-24 用户实测触发）：
 - **之前 spec 写的 `localStorage.USER_INFO.userId` 是错的 localStorage key**——实测确认小红书 web 端**不用** `USER_INFO` 这个 key。
-- 真实存放登录态的 key 是 **`RWP_LOGIN_TOKEN`**（[2026-08-24 opencli browser eval 实测](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-24-opencli-profile-multi-account-design.md)）。
+- 真实存放登录态的 key 是 **`RWP_LOGIN_TOKEN`**（[2026-08-24 opencli browser eval 实测](docs/superpowers/specs/2026-08-24-opencli-profile-multi-account-design.md)）。
 - 实测结果（你机器上跑的）：
  ```json
  {"uid":"63248f450000000023025c1a","expiredAt":1787560018646,"hasAlt":true,"hasRlt":true}
@@ -546,13 +546,13 @@ def check_login(self, foreground: bool = False):
 - `uid` 字段就是真身 userId（hex ObjectId-like 字符串）；`aLt` / `rLt` 是 base64 编码的 token 详细信息；`expiredAt` 是 timestamp ms。
 - cookie 里能看到 `a1=19d75234422yo2mwjvhy286lm1rzzhlrfvbw7glf130000342102`、`webId=`、`gid=` 等小红书自家 cookie——但**不建议读 cookie**，因为 cookie 会随网站升级变化；**`RWP_LOGIN_TOKEN.uid` 更稳定**。
 
-**`fetch_my_user_id()` 同样改用 `browser eval`**：现存实现已经走 `browser eval` 读 USER_INFO.userId（[opencli_adapter.py:245-279](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/backend/app/services/opencli_adapter.py#L245-L279)），但**用了错的 key**——必须改成 `RWP_LOGIN_TOKEN.uid`，否则当前 `fetch_my_user_id` 返回的永远是 None。
+**`fetch_my_user_id()` 同样改用 `browser eval`**：现存实现已经走 `browser eval` 读 USER_INFO.userId（[opencli_adapter.py:245-279](backend/app/services/opencli_adapter.py#L245-L279)），但**用了错的 key**——必须改成 `RWP_LOGIN_TOKEN.uid`，否则当前 `fetch_my_user_id` 返回的永远是 None。
 
 ### 3.3 抓取循环：`crawl_task.py` 改造
 
 **变更：每个 `OpenCLIAdapter` 构造时传 `profile_alias=<account.session_name>`**
 
-[backend/app/tasks/crawl_task.py:417](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/backend/app/tasks/crawl_task.py#L417)、`:485](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/backend/app/tasks/crawl_task.py#L485)、`:620](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/backend/app/tasks/crawl_task.py#L620) 几处 `OpenCLIAdapter(...)` 调用都加 `profile_alias=account.session_name`。
+[backend/app/tasks/crawl_task.py:417](backend/app/tasks/crawl_task.py#L417)、`:485](backend/app/tasks/crawl_task.py#L485)、`:620](backend/app/tasks/crawl_task.py#L620) 几处 `OpenCLIAdapter(...)` 调用都加 `profile_alias=account.session_name`。
 
 不引入新 helper，理由：调用点有限且语义直白（`profile_alias = account.session_name`），抽 helper 反而增加阅读成本。
 
@@ -563,7 +563,7 @@ def check_login(self, foreground: bool = False):
 - `ChromePool.release(session_name)` → no-op（cookie 不在我们进程里，删不掉也没意义）。
 - `chrome_pool._base_user_data_dir` 不再建 `/data/xhs-info-crawl-chrome-acct-<id>/`（避免污染 `/data`，虽然合规但无意义）。
 - migration `0021` 的 `cdp_port` 列保留（向后兼容老 DB）；新代码不再写。
-- 2026-08-19 spec 的 `open-login` / `logout` / `check-login` 端点全部走 `OpenCLIAdapter` 的 `profile_alias` 通道，不再调 `ChromePool.acquire`。`xhs_accounts.py:257-263](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/backend/app/api/v1/xhs_accounts.py#L257-L263)` 的"若账号配置了 cdp_port 但 Chrome 实例还没启动，先启动它"分支删除。
+- 2026-08-19 spec 的 `open-login` / `logout` / `check-login` 端点全部走 `OpenCLIAdapter` 的 `profile_alias` 通道，不再调 `ChromePool.acquire`。`xhs_accounts.py:257-263](backend/app/api/v1/xhs_accounts.py#L257-L263)` 的"若账号配置了 cdp_port 但 Chrome 实例还没启动，先启动它"分支删除。
 
 **扫码交互改写**：用户在 Chrome 顶栏点击自己的头像 → 切 profile → 在该 profile 下打开 xhs 网页 → 扫码。后端"扫码登录"按钮改为"在 Chrome 切换到 `<session_name>` profile 后扫码"指引，不再拉起前台窗口（因为我们不再启 Chrome 实例）。
 

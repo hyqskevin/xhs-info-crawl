@@ -123,7 +123,7 @@
 #### 问题 ④：启动器 LLM/OCR 配置在自定义 DATA_DIR 下不展示
 
 - **触发**：本次 v0.6.1（实测 root cause：用户根本没保存过，三个字段本来就空）
-- **现象**：用户在 DATA_DIR (`/Users/hanamaki_mac_mini/.xhs-info-crawl`) 替换本地数据后，启动器里 LLM API Key/Base URL/Model 字段全部为空
+- **现象**：用户在 DATA_DIR (`/Users/<user>/.xhs-info-crawl`) 替换本地数据后，启动器里 LLM API Key/Base URL/Model 字段全部为空
 - **根因**：启动器只读 `.app/.env`，没读 DATA_DIR/.env
 - **修复**：见 §3.3 多路径合并读取
 - **防重犯**：所有用户配置字段读取走 `_read_launcher_system_config` 的统一合并入口，不直接读单文件
@@ -490,8 +490,8 @@ UI 据此给用户明确引导："OCR 已安装，前往系统配置启用" vs "
 
 | 版本 | 修复（对应 §2 编号） | spec |
 |---|---|---|
-| **v0.7.0+2**（本次） | ㉜ 启动时重绑老 Administrators 组 + Viewers 组权限绑 → 老用户 token 含 `*` → 前端 nav 菜单全回 + 系统配置显 Llm；㉝ 系统配置页暴露 `schedule_consecutive_fail_limit` + `schedule_retry_interval_minutes` 全局默认；㉞ 每 schedule 唯一活跃 + 熔断重启用原 PAUSED 任务（partial unique index 0028 + retry 复用 /tasks/{id}/restart PAUSED 路径） | [permission-rebind](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-22-permission-rebind-admin-groups-design.md) / [circuit-global](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-22-system-config-expose-circuit-global-design.md) / [schedule-unique](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-22-schedule-unique-active-and-paused-restart-design.md) |
-| v0.7.0+1 | ㉚ 打包版启动自动跑 alembic upgrade head，缺列自动补齐；迁移失败 fail-fast 让 launcher 弹"启动失败" | [2026-08-21-package-startup-auto-migrate-design.md](file:///Users/hanamaki_mac_mini/Documents/github/project/xhs-info-crawl/docs/superpowers/specs/2026-08-21-package-startup-auto-migrate-design.md) |
+| **v0.7.0+2**（本次） | ㉜ 启动时重绑老 Administrators 组 + Viewers 组权限绑 → 老用户 token 含 `*` → 前端 nav 菜单全回 + 系统配置显 Llm；㉝ 系统配置页暴露 `schedule_consecutive_fail_limit` + `schedule_retry_interval_minutes` 全局默认；㉞ 每 schedule 唯一活跃 + 熔断重启用原 PAUSED 任务（partial unique index 0028 + retry 复用 /tasks/{id}/restart PAUSED 路径） | [permission-rebind](docs/superpowers/specs/2026-08-22-permission-rebind-admin-groups-design.md) / [circuit-global](docs/superpowers/specs/2026-08-22-system-config-expose-circuit-global-design.md) / [schedule-unique](docs/superpowers/specs/2026-08-22-schedule-unique-active-and-paused-restart-design.md) |
+| v0.7.0+1 | ㉚ 打包版启动自动跑 alembic upgrade head，缺列自动补齐；迁移失败 fail-fast 让 launcher 弹"启动失败" | [2026-08-21-package-startup-auto-migrate-design.md](docs/superpowers/specs/2026-08-21-package-startup-auto-migrate-design.md) |
 | **v0.7.0** | ① OCR Python 包必须进 venv（v0.6.1 错误纠正）/ ㉙ 删 ocr-addon release，OCR 模型走主 release 的 build-ocr-models job | `docs/superpowers/specs/2026-08-21-ocr-packaging-v0.7-design.md` |
 | **v0.6.1+1**（Windows 修复） | ㉗ Windows venv pyvenv.cfg 烧 CI runner 路径 / ㉘ start.vbs 静默入口 | `docs/superpowers/specs/2026-08-21-windows-packaging-pyvenv-relocatable-design.md` |
 | **v0.6.1**（macOS 修复） | ① OCR 选装不再进 venv / ② DATA_DIR 双写 / ③ OCR 开关 `@change` 即同步 / ④ 启动器多路径读 / ⑤ OCR probe 区分 | `docs/superpowers/specs/2026-08-21-packaging-ocr-llm-flow-fix-design.md` |

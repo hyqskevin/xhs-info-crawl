@@ -16,7 +16,7 @@
 "我这里删掉，是不是走默认了"
 ```
 
-用户已执行数据迁移脚本把 `~/.xhs-info-crawl/` 拷到 `~/Library/Application Support/com.xhs-info-crawl.local/`，但 **`.app/.env` 里 `DATA_DIR=/Users/hanamaki_mac_mini/.xhs-info-crawl` 仍指向旧路径**（截图显示 launcher UI "数据根目录" 还是 `/Users/hanamaki_mac_mini/.xhs-info-crawl`）。
+用户已执行数据迁移脚本把 `~/.xhs-info-crawl/` 拷到 `~/Library/Application Support/com.xhs-info-crawl.local/`，但 **`.app/.env` 里 `DATA_DIR=/Users/<user>/.xhs-info-crawl` 仍指向旧路径**（截图显示 launcher UI "数据根目录" 还是 `/Users/<user>/.xhs-info-crawl`）。
 
 按"默认"语义，用户期望：**源目录被删除后，launcher 应自动 fallback 到 DEFAULT_DATA_DIR，不要求用户在 UI 里手动改**。
 
@@ -40,11 +40,11 @@ def resolve_data_dir(env_path, *, project_root, default=None):
 ```
 
 行为细节：
-- `.app/.env` 写了 `DATA_DIR=/Users/hanamaki_mac_mini/.xhs-info-crawl`（v0.7.0+6 时代 launcher 主动写入的绝对路径）
+- `.app/.env` 写了 `DATA_DIR=/Users/<user>/.xhs-info-crawl`（v0.7.0+6 时代 launcher 主动写入的绝对路径）
 - `raw` 非空 → 走 `expanduser` / `is_absolute()` 分支，**永远走不到 `default or DEFAULT_DATA_DIR`**
 - 即使该目录已被用户 `rm -rf`，launcher 也**信任 `.env` 的字面值**，继续用旧路径
 - 下次 .app 启动后：
-  - backend uvicorn 用 `DATA_DIR=/Users/hanamaki_mac_mini/.xhs-info-crawl`（不存在路径）
+  - backend uvicorn 用 `DATA_DIR=/Users/<user>/.xhs-info-crawl`（不存在路径）
   - SQLite 连接 / 日志创建全失败
   - 用户体感："迁移后 .app 起不来了"
 
@@ -240,7 +240,7 @@ logger.info("DATA_DIR 解析: %s", resolved_data_dir)
 
 ### 3.6 LOG_DIR 也加陈旧检测（可选,顺带做）
 
-`.app/.env` 的 `LOG_DIR=/Users/hanamaki_mac_mini/.xhs-info-crawl/logs` 同样会在源目录删除后变成"路径不存在"——这会让 `process_manager` 启动 uvicorn/celery 时报 FileNotFoundError。
+`.app/.env` 的 `LOG_DIR=/Users/<user>/.xhs-info-crawl/logs` 同样会在源目录删除后变成"路径不存在"——这会让 `process_manager` 启动 uvicorn/celery 时报 FileNotFoundError。
 
 但 LOG_DIR 的兜底已有：`process_manager.py::resolve_logs_dir` (L55-L83) 已有 "缺失 → 退化到 DATA_DIR/logs → 兜底 project_root/data/logs" 三级 fallback。所以 LOG_DIR 不需要单独处理陈旧检测——只要 DATA_DIR fallback 成功，LOG_DIR 自动跟着走新路径。
 
@@ -374,11 +374,11 @@ class TestResolveDataDirStale:
    - `test_data_dir_migration_script.py` 全绿
 3. **全量 `make test`** 通过
 4. **现场验证（用户机器）**：
-   - 状态前置：`.app/.env` 含 `DATA_DIR=/Users/hanamaki_mac_mini/.xhs-info-crawl`（过期），`~/Library/Application Support/com.xhs-info-crawl.local/` 已有数据（迁移脚本已跑）
-   - **步骤 1**:用户执行 `rm -rf /Users/hanamaki_mac_mini/.xhs-info-crawl`（源目录已删）
+   - 状态前置：`.app/.env` 含 `DATA_DIR=/Users/<user>/.xhs-info-crawl`（过期），`~/Library/Application Support/com.xhs-info-crawl.local/` 已有数据（迁移脚本已跑）
+   - **步骤 1**:用户执行 `rm -rf /Users/<user>/.xhs-info-crawl`（源目录已删）
    - **步骤 2**:启动 .app
    - **预期**:
-     - 启动器日志卡片显示 warning: `.env DATA_DIR='/Users/hanamaki_mac_mini/.xhs-info-crawl' 已陈旧(路径不存在),fallback 到默认路径 /Users/.../Library/Application Support/com.xhs-info-crawl.local`
+     - 启动器日志卡片显示 warning: `.env DATA_DIR='/Users/<user>/.xhs-info-crawl' 已陈旧(路径不存在),fallback 到默认路径 /Users/.../Library/Application Support/com.xhs-info-crawl.local`
      - 启动器日志卡片显示 INFO: `DATA_DIR 解析: /Users/.../Library/Application Support/com.xhs-info-crawl.local`
      - LLMConfigPanel "数据根目录" = `~/Library/Application Support/com.xhs-info-crawl.local`（UI 自动反映）
      - "数据库预览" = `.../app.db`（新路径的 db）

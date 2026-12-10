@@ -255,7 +255,7 @@ describe('SettingsView', () => {
 
     const input = wrapper.find('input[placeholder="opencli"]')
     expect(input.exists()).toBe(true)
-    await input.setValue('/Users/kevin_w/.nvm/versions/node/v22.18.0/bin/opencli')
+    await input.setValue('/opt/homebrew/bin/opencli')
 
     const saveButton = Array.from(document.body.querySelectorAll('button')).find((b) => b.textContent?.includes('保存配置'))!
     saveButton.dispatchEvent(new Event('click'))
@@ -263,7 +263,7 @@ describe('SettingsView', () => {
 
     expect(mocks.updateSystemConfig).toHaveBeenCalled()
     const payload = mocks.updateSystemConfig.mock.calls[0]?.[0] as Record<string, unknown>
-    expect(payload.opencli_bin).toBe('/Users/kevin_w/.nvm/versions/node/v22.18.0/bin/opencli')
+    expect(payload.opencli_bin).toBe('/opt/homebrew/bin/opencli')
   })
 
   it('saves system config and shows success message', async () => {
