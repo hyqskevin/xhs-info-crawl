@@ -115,13 +115,10 @@ jobs:
         include:
           - target: macos-arm64
             os: macos-latest
-            arch: arm64
           - target: macos-x86_64
             os: macos-15-intel
-            arch: x86_64
           - target: windows-x64
             os: windows-latest
-            arch: x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -140,11 +137,15 @@ jobs:
             echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
           fi
 
+      # paddlepaddle 官方 wheel 只有 macOS arm64 / Windows x64 / Linux x86_64,
+      # 没有 macOS Intel(2026-12 核对 PyPI 3.3.1)。但 PP-OCRv6 模型文件与平台/架构无关
+      # (纯权重文件),x86_64 任务不下载,由 release job 复制 arm64 产物改名得到。
       - name: Download PP-OCRv6_medium models via paddleocr
+        if: matrix.target != 'macos-x86_64'
         shell: bash
         run: |
-          mkdir -p $RUNNER_TEMP/paddlex
-          pip install paddleocr==3.7.0 -i https://pypi.tuna.tsinghua.edu.cn/simple
+          # 模型下载触发:实例化 PaddleOCR 即下载 PP-OCRv6_medium det+rec 到 PADDLE_PDX_CACHE_HOME
+          pip install "paddleocr==3.7.0" "paddlepaddle==3.3.1" -i https://pypi.tuna.tsinghua.edu.cn/simple
           PADDLE_PDX_CACHE_HOME=$RUNNER_TEMP/paddlex python -c "
           from paddleocr import PaddleOCR
           PaddleOCR(lang='ch', use_doc_orientation_classify=False,
@@ -152,13 +153,26 @@ jobs:
           print('OCR models downloaded to', '$RUNNER_TEMP/paddlex')
           "
 
+      # 用 python zipfile 打包(Windows runner 的 Git Bash 不一定带 zip CLI)
       - name: Zip official_models/
+        if: matrix.target != 'macos-x86_64'
         shell: bash
         run: |
-          cd $RUNNER_TEMP/paddlex/official_models
-          zip -r $GITHUB_WORKSPACE/ocr-models-${{ steps.version.outputs.VERSION }}-${{ matrix.target }}.zip .
+          python - <<'PY'
+          import os, zipfile
+          src = os.path.join(os.environ["RUNNER_TEMP"], "paddlex", "official_models")
+          out = os.path.join(os.environ["GITHUB_WORKSPACE"], "ocr-models-${{ steps.version.outputs.VERSION }}-${{ matrix.target }}.zip")
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+              for root, _, files in os.walk(src):
+                  for f in files:
+                      full = os.path.join(root, f)
+                      zf.write(full, os.path.relpath(full, src))
+          print("wrote", out, os.path.getsize(out), "bytes")
+          PY
+          ls -la "$GITHUB_WORKSPACE"/ocr-models-*.zip
 
       - name: Upload artifact
+        if: matrix.target != 'macos-x86_64'
         uses: actions/upload-artifact@v4
         with:
           name: ocr-models-${{ matrix.target }}
@@ -173,6 +187,7 @@ jobs:
 
       - name: Extract version from tag
         id: version
+        shell: bash
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "VERSION=${{ inputs.version }}" >> $GITHUB_OUTPUT
@@ -198,6 +213,14 @@ jobs:
           pattern: ocr-models-*
           path: artifacts
           merge-multiple: true
+      # PP-OCRv6 模型文件与平台/架构无关:macOS Intel 没有 paddlepaddle wheel 无法触发下载,
+      # 直接用 arm64 产物复制一份改名为 x86_64(launcher 按 ocr-models-<ver>-<os>-<arch>.zip 拉取)
+      - name: Derive macOS x86_64 OCR models zip from arm64 artifact
+        shell: bash
+        run: |
+          cp "artifacts/ocr-models-${{ steps.version.outputs.VERSION }}-macos-arm64.zip" \
+             "artifacts/ocr-models-${{ steps.version.outputs.VERSION }}-macos-x86_64.zip"
+          ls -la artifacts
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
